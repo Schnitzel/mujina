@@ -89,6 +89,22 @@ impl Daemon {
             transport_rxs.push(cpu_rx);
         }
 
+        // Inject a built-in board (hardware wired to this SoC) if configured
+        if let Some(device) = crate::transport::builtin::from_env() {
+            info!(board = %device.board_type, "Built-in board configured");
+            let (builtin_tx, builtin_rx) = mpsc::channel::<TransportEvent>(4);
+            if let Err(e) = builtin_tx
+                .send(TransportEvent::Connected(Device::Builtin(device)))
+                .await
+            {
+                error!("Failed to send built-in board event: {}", e);
+            }
+            let _ = builtin_tx
+                .send(TransportEvent::InitialEnumerationComplete)
+                .await;
+            transport_rxs.push(builtin_rx);
+        }
+
         // Board registration channel: backplane forwards board
         // registrations here, the API server collects and serves them.
         let (board_reg_tx, board_reg_rx) = mpsc::channel(10);
