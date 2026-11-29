@@ -728,17 +728,27 @@ impl<L: Link, P: RiPin> Worker<L, P> {
             s.temperature_c = tel.max_temp();
         }
         self.telemetry.lock().unwrap().link_errors = self.chain.stats.read_errors;
-        debug!(
-            hashrate = %HashRate(rate as u64),
-            shares = tel.shares,
-            hw = tel.hw_errors,
-            link = self.chain.stats.read_errors,
-            max_temp = ?tel.max_temp(),
-            "A3197S chain status"
-        );
-        if secs > 60.0 {
+        let window_done = secs > 60.0;
+        if window_done {
+            // Once per window: the counters for tuning and health checks.
+            info!(
+                hashrate = %HashRate(rate as u64),
+                window_s = secs as u64,
+                shares = tel.shares,
+                hw = tel.hw_errors,
+                link = self.chain.stats.read_errors,
+                max_temp = ?tel.max_temp(),
+                "A3197S chain status"
+            );
             self.window_start = Instant::now();
             self.window_shares = 0;
+        } else {
+            debug!(
+                hashrate = %HashRate(rate as u64),
+                shares = tel.shares,
+                hw = tel.hw_errors,
+                "A3197S chain status"
+            );
         }
         self.last_status = Instant::now();
     }
