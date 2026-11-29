@@ -20,3 +20,6 @@ pub mod pll;
 pub mod pvt;
 pub mod regs;
 pub mod work;
+
+#[cfg(test)]
+mod golden_test;
