@@ -88,6 +88,10 @@ pub struct ChainTelemetry {
     pub shares: u64,
     pub hw_errors: u64,
     pub link_errors: u64,
+    /// Nonces for work no longer in the ring (dropped uncounted).
+    pub stale_nonces: u64,
+    /// Valid chip shares per chip, in chain order.
+    pub chip_shares: Vec<u64>,
 }
 
 impl ChainTelemetry {
@@ -208,6 +212,7 @@ impl A3197sThread {
             chip_work: Work::from_le_bytes([0; 32]),
             window_start: Instant::now(),
             window_shares: 0,
+            windows: 0,
             last_status: Instant::now(),
             last_temp: Instant::now(),
             temp_chip: 0,
@@ -295,6 +300,7 @@ impl HashThread for A3197sThread {
 
 struct WorkRecord {
     note: u32,
+    chip: u16,
     task: HashTask,
     extranonce: Option<Extranonce>,
     merkle_root: bitcoin::TxMerkleNode,
@@ -328,6 +334,8 @@ struct Worker<L: Link, P: RiPin> {
     chip_work: Work,
     window_start: Instant,
     window_shares: u64,
+    /// Completed status windows.
+    windows: u64,
     last_status: Instant,
     last_temp: Instant,
     temp_chip: u32,
@@ -521,6 +529,7 @@ impl<L: Link, P: RiPin> Worker<L, P> {
             let mut t = self.telemetry.lock().unwrap();
             t.chips = n;
             t.chip_temps = vec![None; n as usize];
+            t.chip_shares = vec![0; n as usize];
             t.running = true;
             t.freq_mhz = target;
         }
@@ -657,6 +666,7 @@ impl<L: Link, P: RiPin> Worker<L, P> {
         );
         self.ring[note as usize % RING] = Some(WorkRecord {
             note,
+            chip,
             task: task.clone(),
             extranonce,
             merkle_root,
@@ -674,6 +684,7 @@ impl<L: Link, P: RiPin> Worker<L, P> {
             .filter(|r| r.note == n.note0)
         else {
             trace!(note = n.note0, "A3197S nonce for unknown or replaced work");
+            self.telemetry.lock().unwrap().stale_nonces += 1;
             return;
         };
         let template = rec.task.template.as_ref();
@@ -700,6 +711,9 @@ impl<L: Link, P: RiPin> Worker<L, P> {
             return;
         }
         t.shares += 1;
+        if let Some(c) = t.chip_shares.get_mut(rec.chip as usize) {
+            *c += 1;
+        }
         drop(t);
         self.window_shares += 1;
         if rec.task.share_target.is_met_by(hash) {
@@ -737,9 +751,16 @@ impl<L: Link, P: RiPin> Worker<L, P> {
                 shares = tel.shares,
                 hw = tel.hw_errors,
                 link = self.chain.stats.read_errors,
+                stale = tel.stale_nonces,
                 max_temp = ?tel.max_temp(),
                 "A3197S chain status"
             );
+            self.windows += 1;
+            if self.windows.is_multiple_of(10) && !tel.chip_shares.is_empty() {
+                // Cumulative shares per chip, to find weak chips.
+                let list: Vec<String> = tel.chip_shares.iter().map(u64::to_string).collect();
+                info!(shares = list.join(" "), "A3197S per-chip shares");
+            }
             self.window_start = Instant::now();
             self.window_shares = 0;
         } else {
