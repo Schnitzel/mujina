@@ -18,3 +18,4 @@ pub mod frame;
 pub mod pll;
 pub mod pvt;
 pub mod regs;
+pub mod work;
