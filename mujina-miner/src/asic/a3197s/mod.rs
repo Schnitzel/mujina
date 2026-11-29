@@ -16,6 +16,7 @@ pub mod chain;
 mod cpm_table;
 pub mod crc;
 pub mod frame;
+pub mod linux;
 pub mod pll;
 pub mod pvt;
 pub mod regs;
