@@ -16,8 +16,10 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use super::commands::SchedulerCommand;
 use super::server::SharedState;
 use crate::api_client::types::{
-    BoardTelemetry, MinerPatchRequest, MinerTelemetry, SourceTelemetry,
+    BoardSetting, BoardTelemetry, MinerPatchRequest, MinerTelemetry, PoolSettings, Settings,
+    SettingsUpdate, SourceTelemetry,
 };
+use crate::settings::{self, POOL_PASS, POOL_URL, POOL_USER, SettingsFile};
 
 /// Build the v0 API routes with OpenAPI metadata.
 pub fn routes() -> OpenApiRouter<SharedState> {
@@ -28,6 +30,7 @@ pub fn routes() -> OpenApiRouter<SharedState> {
         .routes(routes!(get_board))
         .routes(routes!(get_sources))
         .routes(routes!(get_source))
+        .routes(routes!(get_settings, put_settings))
 }
 
 /// Health check endpoint.
@@ -178,4 +181,129 @@ async fn get_source(
         .cloned()
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
+}
+
+type ApiError = (StatusCode, String);
+
+fn settings_path() -> Result<std::path::PathBuf, ApiError> {
+    settings::configured().ok_or((
+        StatusCode::NOT_FOUND,
+        "no settings file configured (MUJINA_SETTINGS_FILE)".into(),
+    ))
+}
+
+fn board_type() -> Option<String> {
+    std::env::var("MUJINA_BOARD").ok().filter(|b| !b.is_empty())
+}
+
+fn settings_view(file: &SettingsFile) -> Settings {
+    let board = board_type();
+    let keys = board.as_deref().map(settings::board_keys).unwrap_or(&[]);
+    Settings {
+        pool: PoolSettings {
+            url: file.values.get(POOL_URL).cloned().unwrap_or_default(),
+            user: file.values.get(POOL_USER).cloned().unwrap_or_default(),
+            password_set: file.values.get(POOL_PASS).is_some_and(|p| !p.is_empty()),
+        },
+        board: keys
+            .iter()
+            .map(|&(name, var, min, max)| BoardSetting {
+                name: name.into(),
+                value: file.values.get(var).and_then(|v| v.parse().ok()),
+                min,
+                max,
+            })
+            .collect(),
+        board_type: board,
+    }
+}
+
+fn bad(msg: impl Into<String>) -> ApiError {
+    (StatusCode::BAD_REQUEST, msg.into())
+}
+
+fn check_text(name: &str, v: &str, allow_empty: bool) -> Result<(), ApiError> {
+    if (!allow_empty && v.is_empty()) || v.len() > 256 || v.chars().any(char::is_control) {
+        return Err(bad(format!("invalid {name}")));
+    }
+    Ok(())
+}
+
+/// Return the persisted pool and board settings.
+#[utoipa::path(
+    get,
+    path = "/settings",
+    tag = "settings",
+    responses(
+        (status = OK, description = "Persisted settings", body = Settings),
+        (status = NOT_FOUND, description = "No settings file configured"),
+    ),
+)]
+async fn get_settings() -> Result<Json<Settings>, ApiError> {
+    let path = settings_path()?;
+    let file = SettingsFile::load(&path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(settings_view(&file)))
+}
+
+/// Change pool and board settings, then restart the daemon to apply them.
+///
+/// The daemon exits gracefully shortly after replying (the chain powers
+/// down); its supervisor starts it again with the new settings.
+#[utoipa::path(
+    put,
+    path = "/settings",
+    tag = "settings",
+    request_body = SettingsUpdate,
+    responses(
+        (status = OK, description = "Saved; the daemon restarts", body = Settings),
+        (status = BAD_REQUEST, description = "Invalid setting"),
+        (status = NOT_FOUND, description = "No settings file configured"),
+    ),
+)]
+async fn put_settings(Json(req): Json<SettingsUpdate>) -> Result<Json<Settings>, ApiError> {
+    let path = settings_path()?;
+    let mut file = SettingsFile::load(&path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if let Some(url) = &req.pool_url {
+        check_text("pool URL", url, false)?;
+        if !url.starts_with("stratum+tcp://") || url.contains(char::is_whitespace) {
+            return Err(bad("pool URL must look like stratum+tcp://host:port"));
+        }
+        file.values.insert(POOL_URL.into(), url.clone());
+    }
+    if let Some(user) = &req.pool_user {
+        check_text("pool user", user, false)?;
+        if user.contains(char::is_whitespace) {
+            return Err(bad("pool user must not contain spaces"));
+        }
+        file.values.insert(POOL_USER.into(), user.clone());
+    }
+    if let Some(pass) = &req.pool_password {
+        check_text("pool password", pass, true)?;
+        file.values.insert(POOL_PASS.into(), pass.clone());
+    }
+    let board = board_type();
+    let keys = board.as_deref().map(settings::board_keys).unwrap_or(&[]);
+    for (name, value) in &req.board {
+        let Some(&(_, var, min, max)) = keys.iter().find(|k| k.0 == name) else {
+            return Err(bad(format!("unknown board setting {name}")));
+        };
+        if !(min..=max).contains(value) || value.fract() != 0.0 {
+            return Err(bad(format!(
+                "{name} must be a whole number in {min}..{max}"
+            )));
+        }
+        file.values.insert(var.into(), format!("{value}"));
+    }
+    file.save(&path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tracing::info!(path = %path.display(), "Settings saved; restarting to apply them");
+
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = nix::sys::signal::kill(nix::unistd::getpid(), nix::sys::signal::Signal::SIGTERM);
+    });
+    Ok(Json(settings_view(&file)))
 }

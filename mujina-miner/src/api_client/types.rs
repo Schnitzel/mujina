@@ -85,6 +85,50 @@ pub struct MinerPatchRequest {
     pub paused: Option<bool>,
 }
 
+/// Persisted pool and board settings, applied when the daemon restarts.
+///
+/// Available when the daemon runs with a settings file
+/// (`MUJINA_SETTINGS_FILE`), as on miner firmware.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, ToSchema)]
+pub struct Settings {
+    pub pool: PoolSettings,
+    /// Board type the board settings apply to (`MUJINA_BOARD`), if any.
+    pub board_type: Option<String>,
+    /// Board settings by name (e.g. `frequency_mhz`), with their allowed range.
+    pub board: Vec<BoardSetting>,
+}
+
+/// Pool settings. The password is never returned.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, ToSchema)]
+pub struct PoolSettings {
+    pub url: String,
+    pub user: String,
+    pub password_set: bool,
+}
+
+/// One board setting and its allowed range.
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct BoardSetting {
+    pub name: String,
+    pub value: Option<f64>,
+    pub min: f64,
+    pub max: f64,
+}
+
+/// Request body for `PUT /api/v0/settings`. Absent fields are unchanged.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, ToSchema)]
+pub struct SettingsUpdate {
+    #[serde(default)]
+    pub pool_url: Option<String>,
+    #[serde(default)]
+    pub pool_user: Option<String>,
+    #[serde(default)]
+    pub pool_password: Option<String>,
+    /// Board settings by name.
+    #[serde(default)]
+    pub board: std::collections::BTreeMap<String, f64>,
+}
+
 /// Request body for setting a fan's target duty cycle.
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub struct SetFanTargetRequest {
