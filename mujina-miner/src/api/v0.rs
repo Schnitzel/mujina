@@ -207,14 +207,18 @@ fn settings_view(file: &SettingsFile) -> Settings {
         },
         board: keys
             .iter()
-            .map(|&(name, var, min, max)| BoardSetting {
-                name: name.into(),
-                value: file.values.get(var).and_then(|v| v.parse().ok()),
-                min,
-                max,
+            .map(|k| BoardSetting {
+                name: k.name.into(),
+                value: file.values.get(k.var).and_then(|v| k.parse(v)),
+                min: k.min,
+                max: k.max,
+                step: k.step,
+                live: k.live,
+                choices: k.choices.iter().map(|c| c.to_string()).collect(),
             })
             .collect(),
         board_type: board,
+        restarting: false,
     }
 }
 
@@ -246,9 +250,10 @@ async fn get_settings() -> Result<Json<Settings>, ApiError> {
     Ok(Json(settings_view(&file)))
 }
 
-/// Change pool and board settings, then restart the daemon to apply them.
+/// Change pool and board settings.
 ///
-/// The daemon exits gracefully shortly after replying (the chain powers
+/// Live board settings take effect while running. Any other change makes
+/// the daemon exit gracefully shortly after replying (the chain powers
 /// down); its supervisor starts it again with the new settings.
 #[utoipa::path(
     put,
@@ -256,7 +261,7 @@ async fn get_settings() -> Result<Json<Settings>, ApiError> {
     tag = "settings",
     request_body = SettingsUpdate,
     responses(
-        (status = OK, description = "Saved; the daemon restarts", body = Settings),
+        (status = OK, description = "Saved; `restarting` tells whether the daemon restarts", body = Settings),
         (status = BAD_REQUEST, description = "Invalid setting"),
         (status = NOT_FOUND, description = "No settings file configured"),
     ),
@@ -266,6 +271,7 @@ async fn put_settings(Json(req): Json<SettingsUpdate>) -> Result<Json<Settings>,
     let mut file = SettingsFile::load(&path)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    let before = file.values.clone();
     if let Some(url) = &req.pool_url {
         check_text("pool URL", url, false)?;
         if !url.starts_with("stratum+tcp://") || url.contains(char::is_whitespace) {
@@ -287,23 +293,35 @@ async fn put_settings(Json(req): Json<SettingsUpdate>) -> Result<Json<Settings>,
     let board = board_type();
     let keys = board.as_deref().map(settings::board_keys).unwrap_or(&[]);
     for (name, value) in &req.board {
-        let Some(&(_, var, min, max)) = keys.iter().find(|k| k.0 == name) else {
+        let Some(key) = keys.iter().find(|k| k.name == name) else {
             return Err(bad(format!("unknown board setting {name}")));
         };
-        if !(min..=max).contains(value) || value.fract() != 0.0 {
+        if !key.valid(*value) {
             return Err(bad(format!(
-                "{name} must be a whole number in {min}..{max}"
+                "{name} must be in {}..{} in steps of {}",
+                key.min, key.max, key.step
             )));
         }
-        file.values.insert(var.into(), format!("{value}"));
+        file.values.insert(key.var.into(), key.format(*value));
     }
+    let live_vars: Vec<&str> = keys.iter().filter(|k| k.live).map(|k| k.var).collect();
+    let restart = file
+        .values
+        .iter()
+        .any(|(k, v)| before.get(k) != Some(v) && !live_vars.contains(&k.as_str()));
     file.save(&path)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    tracing::info!(path = %path.display(), "Settings saved; restarting to apply them");
-
-    tokio::spawn(async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let _ = nix::sys::signal::kill(nix::unistd::getpid(), nix::sys::signal::Signal::SIGTERM);
-    });
-    Ok(Json(settings_view(&file)))
+    let mut view = settings_view(&file);
+    view.restarting = restart;
+    if restart {
+        tracing::info!(path = %path.display(), "Settings saved; restarting to apply them");
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ =
+                nix::sys::signal::kill(nix::unistd::getpid(), nix::sys::signal::Signal::SIGTERM);
+        });
+    } else {
+        tracing::info!(path = %path.display(), "Settings saved; applied live");
+    }
+    Ok(Json(view))
 }

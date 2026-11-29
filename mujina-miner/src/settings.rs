@@ -26,13 +26,132 @@ pub fn configured() -> Option<PathBuf> {
     std::env::var_os(SETTINGS_FILE_ENV).map(PathBuf::from)
 }
 
-/// Board settings exposed for a board type: (API name, variable, min, max).
-pub fn board_keys(board: &str) -> &'static [(&'static str, &'static str, f64, f64)] {
+/// One board setting: its API name, settings-file variable and allowed values.
+#[derive(Debug, Clone, Copy)]
+pub struct BoardKey {
+    pub name: &'static str,
+    pub var: &'static str,
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+    /// Applied while running (the board re-reads the file); otherwise the
+    /// daemon restarts to apply it.
+    pub live: bool,
+    /// Named values; the API uses the index, the file the name.
+    pub choices: &'static [&'static str],
+}
+
+impl BoardKey {
+    const fn num(
+        name: &'static str,
+        var: &'static str,
+        min: f64,
+        max: f64,
+        step: f64,
+        live: bool,
+    ) -> Self {
+        Self {
+            name,
+            var,
+            min,
+            max,
+            step,
+            live,
+            choices: &[],
+        }
+    }
+
+    /// Value of a settings-file string (a choice's index for choices).
+    pub fn parse(&self, raw: &str) -> Option<f64> {
+        if self.choices.is_empty() {
+            raw.trim().parse().ok()
+        } else {
+            self.choices
+                .iter()
+                .position(|c| *c == raw.trim())
+                .map(|i| i as f64)
+        }
+    }
+
+    /// Settings-file string for a value.
+    pub fn format(&self, v: f64) -> String {
+        match self.choices.get(v as usize) {
+            Some(c) if !self.choices.is_empty() => (*c).to_string(),
+            _ if v.fract() == 0.0 => format!("{}", v as i64),
+            _ => format!("{v}"),
+        }
+    }
+
+    pub fn valid(&self, v: f64) -> bool {
+        let steps = (v - self.min) / self.step;
+        (self.min..=self.max).contains(&v) && (steps - steps.round()).abs() < 1e-6
+    }
+}
+
+const MINI3_KEYS: &[BoardKey] = &[
+    BoardKey {
+        name: "mode",
+        var: "MUJINA_MINI3_MODE",
+        min: 0.0,
+        max: 1.0,
+        step: 1.0,
+        live: true,
+        choices: &["mining", "heater"],
+    },
+    BoardKey::num(
+        "frequency_mhz",
+        "MUJINA_MINI3_FREQ",
+        100.0,
+        500.0,
+        10.0,
+        true,
+    ),
+    BoardKey::num(
+        "heater_target_c",
+        "MUJINA_MINI3_HEATER_TARGET",
+        5.0,
+        30.0,
+        0.5,
+        true,
+    ),
+    BoardKey::num(
+        "heater_min_frequency_mhz",
+        "MUJINA_MINI3_HEATER_MIN_FREQ",
+        100.0,
+        400.0,
+        10.0,
+        true,
+    ),
+    BoardKey::num(
+        "display_brightness_pct",
+        "MUJINA_MINI3_BRIGHTNESS",
+        0.0,
+        100.0,
+        5.0,
+        true,
+    ),
+    BoardKey::num(
+        "display_page_seconds",
+        "MUJINA_MINI3_PAGE_SECONDS",
+        0.0,
+        60.0,
+        1.0,
+        true,
+    ),
+    BoardKey::num(
+        "voltage_cv",
+        "MUJINA_MINI3_VOLTAGE",
+        1950.0,
+        2150.0,
+        10.0,
+        false,
+    ),
+];
+
+/// Board settings exposed for a board type.
+pub fn board_keys(board: &str) -> &'static [BoardKey] {
     match board {
-        "avalon-mini3" => &[
-            ("frequency_mhz", "MUJINA_MINI3_FREQ", 100.0, 500.0),
-            ("voltage_cv", "MUJINA_MINI3_VOLTAGE", 1950.0, 2150.0),
-        ],
+        "avalon-mini3" => MINI3_KEYS,
         _ => &[],
     }
 }
@@ -142,6 +261,18 @@ mod tests {
         let text = s.render();
         assert!(text.contains("MUJINA_POOL_PASS='it'\\''s a $secret'"));
         assert_eq!(SettingsFile::parse(&text), s);
+    }
+
+    #[test]
+    fn board_keys_parse_and_validate() {
+        let keys = board_keys("avalon-mini3");
+        let mode = keys.iter().find(|k| k.name == "mode").unwrap();
+        assert_eq!(mode.parse("heater"), Some(1.0));
+        assert_eq!(mode.format(0.0), "mining");
+        let target = keys.iter().find(|k| k.name == "heater_target_c").unwrap();
+        assert!(target.valid(21.5) && !target.valid(21.3) && !target.valid(31.0));
+        assert_eq!(target.format(21.5), "21.5");
+        assert_eq!(target.format(21.0), "21");
     }
 
     #[test]

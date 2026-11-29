@@ -96,6 +96,9 @@ pub struct Settings {
     pub board_type: Option<String>,
     /// Board settings by name (e.g. `frequency_mhz`), with their allowed range.
     pub board: Vec<BoardSetting>,
+    /// Set in a PUT reply when the daemon restarts to apply the change.
+    #[serde(default)]
+    pub restarting: bool,
 }
 
 /// Pool settings. The password is never returned.
@@ -106,13 +109,20 @@ pub struct PoolSettings {
     pub password_set: bool,
 }
 
-/// One board setting and its allowed range.
+/// One board setting and its allowed values.
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub struct BoardSetting {
     pub name: String,
+    /// Current value; for a choice, the index into `choices`.
     pub value: Option<f64>,
     pub min: f64,
     pub max: f64,
+    pub step: f64,
+    /// Applied while running; otherwise saving restarts the daemon.
+    pub live: bool,
+    /// Named values, when the setting is a choice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
 }
 
 /// Request body for `PUT /api/v0/settings`. Absent fields are unchanged.
