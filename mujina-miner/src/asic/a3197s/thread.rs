@@ -11,7 +11,7 @@
 //! nonce FIFO is read before each new work.
 
 use std::cmp::max;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -98,6 +98,46 @@ impl ChainTelemetry {
 
 pub type SharedTelemetry = Arc<Mutex<ChainTelemetry>>;
 
+/// Run-time control of a running chain, shared with the board.
+///
+/// The worker steps the chips toward `frequency` (one 20 MHz PLL step at a
+/// time, as the start-up ramp does) while mining. `hold` powers the chain
+/// down but keeps the current task; clearing it brings the chain back up.
+#[derive(Debug)]
+pub struct ChainControl {
+    frequency_mhz: AtomicU32,
+    hold: AtomicBool,
+}
+
+impl ChainControl {
+    pub fn new(frequency_mhz: u32) -> Self {
+        Self {
+            frequency_mhz: AtomicU32::new(frequency_mhz),
+            hold: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_frequency(&self, mhz: u32) {
+        self.frequency_mhz
+            .store(mhz.max(INIT_FREQ), Ordering::Relaxed);
+    }
+
+    pub fn frequency(&self) -> u32 {
+        self.frequency_mhz.load(Ordering::Relaxed)
+    }
+
+    pub fn set_hold(&self, hold: bool) {
+        self.hold.store(hold, Ordering::Relaxed);
+    }
+
+    pub fn held(&self) -> bool {
+        self.hold.load(Ordering::Relaxed)
+    }
+}
+
+/// Retry delay after a failed bring-up.
+const BRING_UP_RETRY: Duration = Duration::from_secs(30);
+
 enum Cmd {
     Task {
         task: HashTask,
@@ -122,7 +162,8 @@ pub struct A3197sThread {
 }
 
 impl A3197sThread {
-    /// Start the worker. `fault` stops it (the board sets it on a safety trip).
+    /// Start the worker. `fault` stops it (the board sets it on a safety
+    /// trip); `control` sets frequency and hold while it runs.
     pub fn spawn<L, P>(
         name: String,
         config: A3197sConfig,
@@ -130,6 +171,7 @@ impl A3197sThread {
         power: Box<dyn ChainPower>,
         telemetry: SharedTelemetry,
         fault: Arc<AtomicBool>,
+        control: Arc<ChainControl>,
     ) -> Result<Self>
     where
         L: Link + Send + 'static,
@@ -147,6 +189,10 @@ impl A3197sThread {
             power,
             telemetry,
             fault,
+            control,
+            freq: 0,
+            last_freq_step: Instant::now(),
+            retry_at: None,
             status: Arc::clone(&status),
             event_tx: event_tx.clone(),
             chips: 0,
@@ -261,6 +307,12 @@ struct Worker<L: Link, P: RiPin> {
     power: Box<dyn ChainPower>,
     telemetry: SharedTelemetry,
     fault: Arc<AtomicBool>,
+    control: Arc<ChainControl>,
+    /// PLL0 frequency the chips run at now, MHz (0 when down).
+    freq: u32,
+    last_freq_step: Instant,
+    /// After a failed bring-up, no new attempt before this.
+    retry_at: Option<Instant>,
     status: Arc<RwLock<HashThreadStatus>>,
     event_tx: mpsc::Sender<HashThreadEvent>,
     chips: u32,
@@ -301,7 +353,7 @@ impl<L: Link, P: RiPin> Worker<L, P> {
                 self.shut_down();
                 return; // drops event_tx: the scheduler removes this thread
             }
-            let cmd = if self.task.is_some() {
+            let cmd = if self.task.is_some() && self.up {
                 cmd_rx.try_recv().ok()
             } else {
                 match cmd_rx.recv_timeout(Duration::from_millis(200)) {
@@ -330,10 +382,25 @@ impl<L: Link, P: RiPin> Worker<L, P> {
                 }
                 None => {}
             }
-            if self.task.is_some()
-                && self.up
-                && let Err(e) = self.step()
-            {
+            if self.task.is_none() {
+                continue;
+            }
+            if self.control.held() {
+                if self.up {
+                    info!("A3197S chain: hold requested");
+                    self.shut_down();
+                }
+            } else if !self.up {
+                if self.retry_at.is_none_or(|t| Instant::now() >= t) {
+                    if let Err(e) = self.bring_up() {
+                        error!(error = %e, "A3197S chain bring-up failed; retrying later");
+                        self.shut_down();
+                        self.retry_at = Some(Instant::now() + BRING_UP_RETRY);
+                    } else {
+                        self.retry_at = None;
+                    }
+                }
+            } else if let Err(e) = self.step() {
                 error!(error = %e, "A3197S chain link failed; powering off");
                 self.shut_down();
                 self.task = None;
@@ -346,6 +413,7 @@ impl<L: Link, P: RiPin> Worker<L, P> {
             bail!("A3197S chains need extranonce iteration (one extranonce per chip)");
         }
         if !self.up
+            && !self.control.held()
             && let Err(e) = self.bring_up()
         {
             self.shut_down();
@@ -370,6 +438,7 @@ impl<L: Link, P: RiPin> Worker<L, P> {
             error!(error = %e, "A3197S chain: power off failed");
         }
         self.up = false;
+        self.freq = 0;
         self.versions = None;
         self.set_active(false);
         let mut t = self.telemetry.lock().unwrap();
@@ -434,7 +503,7 @@ impl<L: Link, P: RiPin> Worker<L, P> {
         let (th, tl) = chip_target_regs(self.chip_target);
         c.set_target(th, tl)?;
         c.enter_work_mode()?;
-        let target = self.config.freq_mhz.max(INIT_FREQ);
+        let target = self.control.frequency().max(INIT_FREQ);
         let mut f = INIT_FREQ;
         while f < target {
             f = (f + FREQ_INTERVAL).min(target);
@@ -456,9 +525,12 @@ impl<L: Link, P: RiPin> Worker<L, P> {
             t.freq_mhz = target;
         }
         self.up = true;
+        self.freq = target;
+        self.last_freq_step = Instant::now();
         self.next_chip = 0;
         self.window_start = Instant::now();
         self.window_shares = 0;
+        self.set_active(self.task.is_some());
         info!(chips = n, freq_mhz = target, "A3197S chain running");
         Ok(())
     }
@@ -492,10 +564,34 @@ impl<L: Link, P: RiPin> Worker<L, P> {
             self.last_temp = Instant::now();
             self.read_temp()?;
         }
+        self.follow_frequency()?;
         if self.last_status.elapsed() >= Duration::from_secs(5) {
             self.publish_status();
         }
         std::thread::sleep(self.config.cadence);
+        Ok(())
+    }
+
+    /// Step the PLLs one 20 MHz step toward the requested frequency, at most
+    /// once per ramp step, with the sequence the start-up ramp uses.
+    fn follow_frequency(&mut self) -> Result<()> {
+        let want = self.control.frequency().max(INIT_FREQ);
+        if want == self.freq || self.last_freq_step.elapsed() < self.config.ramp_step {
+            return Ok(());
+        }
+        let f = if want > self.freq {
+            (self.freq + FREQ_INTERVAL).min(want)
+        } else {
+            self.freq.saturating_sub(FREQ_INTERVAL).max(want)
+        };
+        self.chain
+            .set_pll(BROADCAST, true, &PllConfig::from_base(f))?;
+        self.freq = f;
+        self.last_freq_step = Instant::now();
+        self.telemetry.lock().unwrap().freq_mhz = f;
+        if f == want {
+            info!(freq_mhz = f, "A3197S chain frequency reached");
+        }
         Ok(())
     }
 

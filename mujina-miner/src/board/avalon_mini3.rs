@@ -39,7 +39,10 @@ use crate::{
         a3197s::{
             chain::Chain,
             linux::{SerialLink, SysfsGpio},
-            thread::{A3197sConfig, A3197sThread, ChainPower, ChainTelemetry, SharedTelemetry},
+            thread::{
+                A3197sConfig, A3197sThread, ChainControl, ChainPower, ChainTelemetry,
+                SharedTelemetry,
+            },
         },
         hash_thread::HashThread,
     },
@@ -284,6 +287,7 @@ async fn create_board() -> Result<BackplaneConnector> {
         Box::new(power),
         chain_tel.clone(),
         fault.clone(),
+        Arc::new(ChainControl::new(settings.freq_mhz)),
     )?;
 
     let cancel = CancellationToken::new();
