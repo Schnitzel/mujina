@@ -12,6 +12,7 @@ pub mod job_source;
 pub mod mgmt_protocol;
 pub mod peripheral;
 pub mod scheduler;
+pub mod settings;
 pub mod stratum_v1;
 #[cfg(test)]
 mod testing;
