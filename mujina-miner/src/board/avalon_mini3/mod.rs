@@ -20,6 +20,7 @@
 //! | `MUJINA_MINI3_PAGE_SECONDS`    | 8       | display page rotation, s; 0 = manual (live) |
 //! | `MUJINA_MINI3_VOLTAGE`         | 2100    | hashboard rail, 10 mV (1950..2150)    |
 //! | `MUJINA_MINI3_CHIP_DIFF`       | 256     | chip nonce filter difficulty          |
+//! | `MUJINA_MINI3_CADENCE_MS`      | 30      | pause between chip visits, ms         |
 //! | `MUJINA_MINI3_MAX_POWER_W`     | 800     | output power trip, W                  |
 //! | `MUJINA_MINI3_KEY_TP1`         | 103     | key code of touch pad 1 (KEY_UP)      |
 //! | `MUJINA_MINI3_KEY_TP2`         | 106     | key code of touch pad 2 (KEY_RIGHT)   |
@@ -105,6 +106,8 @@ const FREQ_MAX_MHZ: u32 = 500;
 struct Settings {
     voltage_cv: u16,
     chip_diff: u64,
+    /// Pause between chip visits, ms.
+    cadence_ms: u64,
     max_power_w: u16,
     key_tp1: u16,
     key_tp2: u16,
@@ -122,6 +125,7 @@ impl Settings {
         let s = Self {
             voltage_cv: env_num("MUJINA_MINI3_VOLTAGE", 2100),
             chip_diff: env_num("MUJINA_MINI3_CHIP_DIFF", 256),
+            cadence_ms: env_num("MUJINA_MINI3_CADENCE_MS", 30),
             max_power_w: env_num("MUJINA_MINI3_MAX_POWER_W", 800),
             key_tp1: env_num("MUJINA_MINI3_KEY_TP1", buttons::KEY_UP),
             key_tp2: env_num("MUJINA_MINI3_KEY_TP2", buttons::KEY_RIGHT),
@@ -134,6 +138,9 @@ impl Settings {
         }
         if s.max_power_w > 900 {
             bail!("MUJINA_MINI3_MAX_POWER_W {} above 900 W", s.max_power_w);
+        }
+        if !(1..=100).contains(&s.cadence_ms) {
+            bail!("MUJINA_MINI3_CADENCE_MS {} outside 1..=100", s.cadence_ms);
         }
         Ok(s)
     }
@@ -346,6 +353,7 @@ async fn create_board() -> Result<BackplaneConnector> {
         mode = if live.heater { "heater" } else { "mining" },
         freq_mhz = live.freq_mhz,
         voltage = settings.voltage_cv as f32 / 100.0,
+        cadence_ms = settings.cadence_ms,
         "Avalon Mini 3 board"
     );
 
@@ -378,6 +386,7 @@ async fn create_board() -> Result<BackplaneConnector> {
         freq_mhz: live.freq_mhz,
         chip_difficulty: settings.chip_diff,
         expected_chips: Some(66),
+        cadence: Duration::from_millis(settings.cadence_ms),
         ..Default::default()
     };
     let thread = A3197sThread::spawn(
