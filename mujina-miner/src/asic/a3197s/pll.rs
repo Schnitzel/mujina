@@ -3,7 +3,7 @@
 //! Ports of `get_cpm_pll`, `correct_freq` and `calc_mux_div_mode` from
 //! Canaan's `canaan_sdk_for_linux` `hal/asic/a3197s/a3197s_pll.c` and
 //! `a3197s_pll_seq.c` (MIT). The register sequence itself is in
-//! `Chain::set_pll`.
+//! [`super::chain::Chain::set_pll`].
 
 use super::cpm_table::CPM_TABLE;
 use super::regs::DEFAULT_MUX;

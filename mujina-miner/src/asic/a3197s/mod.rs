@@ -12,6 +12,7 @@
 //! firmware; prior reverse engineering by aadhi1014
 //! ([nano-mujina](https://github.com/aadhi1014/nano-mujina)) helped.
 
+pub mod chain;
 mod cpm_table;
 pub mod crc;
 pub mod frame;
