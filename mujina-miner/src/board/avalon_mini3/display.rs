@@ -248,12 +248,20 @@ pub enum Page {
     Power,
     ChipTemp,
     Room,
+    /// Heater target.
+    Target,
 }
 
 /// Page order per mode.
 pub fn pages(heater: bool) -> &'static [Page] {
     if heater {
-        &[Page::Room, Page::Hashrate, Page::Power, Page::ChipTemp]
+        &[
+            Page::Room,
+            Page::Target,
+            Page::Hashrate,
+            Page::Power,
+            Page::ChipTemp,
+        ]
     } else {
         &[Page::Hashrate, Page::Power, Page::ChipTemp, Page::Room]
     }
@@ -372,13 +380,15 @@ pub fn render(v: &View, page: usize, blink: bool) -> Frame {
             );
             f.small("°", 13, 1, c);
             f.small("C", 16, 1, c);
+            f.small("h", 15, 7, DIM);
             if v.heater {
-                f.small(">", 12, 7, AMBER);
-                f.small(&digits(v.target_c as f64, 2), 16, 7, AMBER);
+                // The heating output replaces the page dots.
                 f.bar(v.output, ORANGE);
                 return f;
             }
-            f.small("h", 15, 7, DIM);
+        }
+        Page::Target => {
+            big_tenths(&mut f, v.target_c, AMBER);
         }
     }
     f.dots(
@@ -388,13 +398,20 @@ pub fn render(v: &View, page: usize, blink: bool) -> Frame {
     f
 }
 
+/// A temperature as large whole degrees and a small tenth ("21.5");
+/// returns the next free column.
+fn big_tenths(f: &mut Frame, t: f32, c: Rgb) -> i32 {
+    let t = (t * 10.0).round() / 10.0;
+    let whole = t.trunc() as i32;
+    let x = f.big(&format!("{whole}"), 1, 1, c);
+    let tenth = ((t - whole as f32) * 10.0).round() as i32;
+    f.small(&format!(".{tenth}"), x, 5, c)
+}
+
 /// The target-temperature editor.
 pub fn render_target(target: f32, blink: bool) -> Frame {
     let mut f = Frame::default();
-    let whole = target.trunc() as i32;
-    let x = f.big(&format!("{whole}"), 1, 1, AMBER);
-    let tenth = ((target - whole as f32) * 10.0).round() as i32;
-    f.small(&format!(".{tenth}"), x, 5, AMBER);
+    big_tenths(&mut f, target, AMBER);
     f.small("^", 18, 1, WHITE);
     f.small("v", 18, 8, WHITE);
     if blink {
@@ -462,7 +479,7 @@ mod tests {
             output: 0.7,
             progress: 0.0,
         };
-        for p in 0..4 {
+        for p in 0..pages(true).len() {
             let f = render(&v, p, true);
             assert!(f.0.iter().flatten().any(Option::is_some), "page {p} empty");
         }
@@ -476,5 +493,88 @@ mod tests {
                 .any(Option::is_some)
         );
         assert_eq!(digits(1234.0, 3), "---");
+    }
+
+    /// Write example frames as PPM images for the documentation:
+    /// `MINI3_DISPLAY_DUMP=dir cargo test dump_frames -- --ignored`.
+    #[test]
+    #[ignore]
+    fn dump_frames() {
+        let dir = std::path::PathBuf::from(std::env::var("MINI3_DISPLAY_DUMP").unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let mining = View {
+            heater: false,
+            state: State::Running,
+            fault: "HOT",
+            hashrate_ths: Some(28.3),
+            power_w: Some(483),
+            chip_c: Some(59.0),
+            room_c: Some(21.4),
+            target_c: 21.5,
+            output: 0.0,
+            progress: 0.6,
+        };
+        let heater = View {
+            heater: true,
+            room_c: Some(20.6),
+            output: 0.7,
+            ..mining.clone()
+        };
+        let frames = [
+            ("mining-hashrate", render(&mining, 0, false)),
+            ("mining-power", render(&mining, 1, false)),
+            ("mining-chip", render(&mining, 2, false)),
+            ("mining-room", render(&mining, 3, false)),
+            ("heater-room", render(&heater, 0, false)),
+            ("heater-target-page", render(&heater, 1, false)),
+            (
+                "heater-idle",
+                render(
+                    &View {
+                        state: State::Idle,
+                        room_c: Some(22.1),
+                        output: 0.0,
+                        ..heater.clone()
+                    },
+                    0,
+                    false,
+                ),
+            ),
+            ("heater-target", render_target(21.5, true)),
+            (
+                "starting",
+                render(
+                    &View {
+                        state: State::Starting,
+                        ..mining.clone()
+                    },
+                    0,
+                    false,
+                ),
+            ),
+            (
+                "fault",
+                render(
+                    &View {
+                        state: State::Fault,
+                        ..mining.clone()
+                    },
+                    0,
+                    true,
+                ),
+            ),
+            ("mode-heat", render_message("HEAT", "MODE", ORANGE)),
+        ];
+        for (name, f) in frames {
+            let mut ppm = format!("P3\n{W} {H}\n255\n");
+            for row in f.0.iter() {
+                for px in row {
+                    let (r, g, b) = px.unwrap_or((0, 0, 0));
+                    ppm.push_str(&format!("{r} {g} {b} "));
+                }
+                ppm.push('\n');
+            }
+            std::fs::write(dir.join(format!("{name}.ppm")), ppm).unwrap();
+        }
     }
 }
