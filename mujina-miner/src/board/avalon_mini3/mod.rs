@@ -21,7 +21,7 @@
 //! | `MUJINA_MINI3_VOLTAGE`         | 2100    | hashboard rail, 10 mV (1950..2150)    |
 //! | `MUJINA_MINI3_CHIP_DIFF`       | 256     | chip nonce filter difficulty          |
 //! | `MUJINA_MINI3_MAX_POWER_W`     | 800     | output power trip, W                  |
-//! | `MUJINA_MINI3_KEY_TP1`         | 116     | key code of touch pad 1 (KEY_POWER)   |
+//! | `MUJINA_MINI3_KEY_TP1`         | 103     | key code of touch pad 1 (KEY_UP)      |
 //! | `MUJINA_MINI3_KEY_TP2`         | 106     | key code of touch pad 2 (KEY_RIGHT)   |
 //!
 //! Touch pads: tp1 click = display on/off, tp1 hold 2 s = pause/resume;
@@ -123,7 +123,7 @@ impl Settings {
             voltage_cv: env_num("MUJINA_MINI3_VOLTAGE", 2100),
             chip_diff: env_num("MUJINA_MINI3_CHIP_DIFF", 256),
             max_power_w: env_num("MUJINA_MINI3_MAX_POWER_W", 800),
-            key_tp1: env_num("MUJINA_MINI3_KEY_TP1", buttons::KEY_POWER),
+            key_tp1: env_num("MUJINA_MINI3_KEY_TP1", buttons::KEY_UP),
             key_tp2: env_num("MUJINA_MINI3_KEY_TP2", buttons::KEY_RIGHT),
         };
         if !(1950..=2150).contains(&s.voltage_cv) {
@@ -394,6 +394,13 @@ async fn create_board() -> Result<BackplaneConnector> {
     let key_devices = buttons::find_devices();
     if key_devices.is_empty() {
         warn!("touch pads: no input devices");
+    } else {
+        info!(
+            devices = ?key_devices,
+            tp1 = settings.key_tp1,
+            tp2 = settings.key_tp2,
+            "Avalon Mini 3: touch pads"
+        );
     }
     for path in key_devices {
         if let Err(e) = buttons::spawn_reader(path.clone(), key_tx.clone()) {
@@ -402,6 +409,7 @@ async fn create_board() -> Result<BackplaneConnector> {
     }
     drop(key_tx);
     let matrix = Matrix::open()
+        .inspect(|_| info!("Avalon Mini 3: LED matrix ready"))
         .map_err(|e| warn!(error = %e, "LED matrix unavailable"))
         .ok();
 
@@ -539,7 +547,16 @@ async fn monitor(m: Monitor) {
         tokio::select! {
             _ = cancel.cancelled() => break,
             Some(ev) = key_rx.recv() => {
-                debug!(code = ev.code, pressed = ev.pressed, "touch pad");
+                if ev.pressed {
+                    let pad = if ev.code == s.key_tp1 {
+                        "tp1"
+                    } else if ev.code == s.key_tp2 {
+                        "tp2"
+                    } else {
+                        "none"
+                    };
+                    info!(code = ev.code, pad, "Avalon Mini 3: touch pad pressed");
+                }
                 if let Some(g) = gestures.event(ev) {
                     on_gesture(g, &s, &mut live, &mut ui, &mut thermostat);
                 }
@@ -799,7 +816,7 @@ fn finish_edit(target: f32, live: &mut Live, ui: &mut Ui) {
 fn on_gesture(g: Gesture, s: &Settings, live: &mut Live, ui: &mut Ui, thermostat: &mut Thermostat) {
     use display::{AMBER, ORANGE, WHITE, render_message};
     let (tp1, tp2) = (s.key_tp1, s.key_tp2);
-    debug!(?g, "touch pad gesture");
+    info!(?g, "Avalon Mini 3: touch pad gesture");
     if !ui.on && !matches!(g, Gesture::Click(c) if c == tp1) {
         ui.on = true; // any touch wakes the display
         return;

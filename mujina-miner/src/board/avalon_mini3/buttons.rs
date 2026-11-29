@@ -1,11 +1,11 @@
 //! The two touch pads next to the display (Linux gpio-keys).
 //!
-//! The stock firmware reads two input devices: `pmu_input` (the K230 PMU's
-//! power key, KEY_POWER) and `gpio_keys` (KEY_UP on GPIO30, KEY_RIGHT on
-//! GPIO10, KEY_LEFT on GPIO0, which is the BOOT0 button on the controller
-//! board). Which key each touch pad is follows the board settings; every
-//! press is logged with its code. [`Gestures`] turns presses into clicks,
-//! double clicks and 2 s holds.
+//! The `gpio_keys` input device reports KEY_UP (GPIO30), KEY_RIGHT (GPIO10)
+//! and KEY_LEFT (GPIO0, the BOOT0 button on the controller board). The stock
+//! firmware's `btn_scan_handle` handles only those three codes: KEY_UP is
+//! "tp1 power", KEY_RIGHT is "tp2 function", and a 5 s hold of KEY_LEFT is
+//! its hidden factory reset. The key codes follow the board settings.
+//! [`Gestures`] turns presses into clicks, double clicks and 2 s holds.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -16,9 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::tracing::prelude::*;
 
-#[cfg(test)]
 pub const KEY_UP: u16 = 103;
-pub const KEY_POWER: u16 = 116;
 /// BOOT0 on the controller board (not used as a touch pad).
 #[cfg(test)]
 pub const KEY_LEFT: u16 = 105;
@@ -34,7 +32,7 @@ pub struct KeyEvent {
     pub at: Instant,
 }
 
-/// The input devices the touch pads report on, found by name.
+/// The input device the touch pads report on, found by name.
 pub fn find_devices() -> Vec<PathBuf> {
     let mut found = Vec::new();
     let Ok(dir) = fs::read_dir("/sys/class/input") else {
@@ -46,7 +44,7 @@ pub fn find_devices() -> Vec<PathBuf> {
             continue;
         }
         let dev_name = fs::read_to_string(e.path().join("device/name")).unwrap_or_default();
-        if matches!(dev_name.trim(), "gpio_keys" | "gpio-keys" | "pmu_input") {
+        if matches!(dev_name.trim(), "gpio_keys" | "gpio-keys") {
             found.push(PathBuf::from("/dev/input").join(&name));
         }
     }
