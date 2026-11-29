@@ -8,7 +8,7 @@
 //! checks the transmitted bytes against the C code.
 //!
 //! The chain is polled: the controller sends a command, the addressed chip
-//! answers in-band. Everything here blocks; the hash thread runs it on its
+//! answers in-band. Everything here blocks; [`super::thread`] runs it on its
 //! own OS thread.
 
 use std::io;

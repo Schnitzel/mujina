@@ -20,6 +20,7 @@ pub mod linux;
 pub mod pll;
 pub mod pvt;
 pub mod regs;
+pub mod thread;
 pub mod work;
 
 #[cfg(test)]
