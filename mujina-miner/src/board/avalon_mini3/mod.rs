@@ -1,0 +1,882 @@
+//! Canaan Avalon Mini 3, with mujina running on its own K230 controller.
+//!
+//! One hashboard: 66 A3197S chips in series on `/dev/ttyS3` (UART3, needs the
+//! mujina kernel device tree and the 96 MHz UART3 clock), RI on GPIO31. The
+//! PSU controller is on I2C0 (0x2C), the hashboard MCU on I2C3 (0x10). The
+//! fan is PWM3 (25 kHz, active high) with its tachometer on `/dev/timer5`.
+//! An NTC on ADC channel 0 measures the intake air; a 22 x 13 LED matrix and
+//! two touch pads sit on the front.
+//!
+//! Selected with `MUJINA_BOARD=avalon-mini3`. Settings (environment, and
+//! live from `MUJINA_SETTINGS_FILE` where marked):
+//!
+//! | variable                       | default | meaning                               |
+//! |--------------------------------|---------|---------------------------------------|
+//! | `MUJINA_MINI3_MODE`            | mining  | `mining` (always on) or `heater` (live) |
+//! | `MUJINA_MINI3_FREQ`            | 300     | chip frequency, MHz; heater maximum (live) |
+//! | `MUJINA_MINI3_HEATER_TARGET`   | 21      | heater room target, C (live)          |
+//! | `MUJINA_MINI3_HEATER_MIN_FREQ` | 150     | heater minimum frequency, MHz (live)  |
+//! | `MUJINA_MINI3_BRIGHTNESS`      | 40      | display brightness, % (live)          |
+//! | `MUJINA_MINI3_PAGE_SECONDS`    | 8       | display page rotation, s; 0 = manual (live) |
+//! | `MUJINA_MINI3_VOLTAGE`         | 2100    | hashboard rail, 10 mV (1950..2150)    |
+//! | `MUJINA_MINI3_CHIP_DIFF`       | 256     | chip nonce filter difficulty          |
+//! | `MUJINA_MINI3_MAX_POWER_W`     | 800     | output power trip, W                  |
+//! | `MUJINA_MINI3_KEY_TP1`         | 116     | key code of touch pad 1 (KEY_POWER)   |
+//! | `MUJINA_MINI3_KEY_TP2`         | 106     | key code of touch pad 2 (KEY_RIGHT)   |
+//!
+//! Touch pads: tp1 click = display on/off, tp1 hold 2 s = pause/resume;
+//! tp2 click = next page, tp2 double click = mining/heater mode, tp2 hold
+//! 2 s = edit the heater target (tp1 −0.5 C, tp2 +0.5 C).
+//!
+//! Safety, in both modes: a monitor task trips on output power, chip
+//! temperature (95 C), hashboard temperature (80 C), fan stall, PSU error or
+//! lost telemetry. A trip switches the PSU off directly and stops the chain
+//! thread until mujina restarts.
+
+mod buttons;
+mod display;
+mod heater;
+mod inlet;
+
+use std::io;
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context as _, Result, bail};
+use futures::executor::block_on;
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::time::{self, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
+
+use super::{BackplaneConnector, BoardInfo, VirtualBoardDescriptor};
+use crate::{
+    api_client::types::{
+        BoardTelemetry, Fan, PowerMeasurement, TemperatureSensor, ThreadTelemetry,
+    },
+    asic::{
+        a3197s::{
+            chain::Chain,
+            linux::{SerialLink, SysfsGpio},
+            thread::{
+                A3197sConfig, A3197sThread, ChainControl, ChainPower, ChainTelemetry,
+                SharedTelemetry,
+            },
+        },
+        hash_thread::HashThread,
+    },
+    hw_trait::linux_i2c::LinuxI2c,
+    peripheral::{avalon_hbmcu::HashboardMcu, avalon_psu::AvalonPsu},
+    settings::{self, SettingsFile},
+    tracing::prelude::*,
+    types::Temperature,
+};
+use buttons::{Gesture, Gestures, KeyEvent};
+use display::{Frame, Matrix, State, View};
+use heater::Thermostat;
+
+inventory::submit! {
+    VirtualBoardDescriptor {
+        device_type: "avalon-mini3",
+        name: "Avalon Mini 3",
+        create_fn: || Box::pin(create_board()),
+    }
+}
+
+const BOARD: &str = "avalon-mini3";
+const CHAIN_UART: &str = "/dev/ttyS3";
+const RI_GPIO: u32 = 31;
+/// Driven low by the stock firmware's `board_gpio_init`.
+const GPIO29: u32 = 29;
+const PWM: &str = "/sys/class/pwm/pwmchip0";
+const PWM_CH: u32 = 3;
+const PWM_PERIOD_NS: u32 = 40_000;
+const TACH: &str = "/dev/timer5";
+/// Tach pulses per revolution (unconfirmed for this fan; RPM may be off by 2/3).
+const TACH_PULSES_PER_REV: u32 = 2;
+const CHIP_TEMP_MAX_C: f32 = 95.0;
+const BOARD_TEMP_MAX_C: f32 = 80.0;
+/// Highest frequency any setting may ask for (tested range).
+const FREQ_MAX_MHZ: u32 = 500;
+
+/// Settings fixed for the daemon's lifetime.
+#[derive(Debug, Clone)]
+struct Settings {
+    voltage_cv: u16,
+    chip_diff: u64,
+    max_power_w: u16,
+    key_tp1: u16,
+    key_tp2: u16,
+}
+
+fn env_num<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+impl Settings {
+    fn from_env() -> Result<Self> {
+        let s = Self {
+            voltage_cv: env_num("MUJINA_MINI3_VOLTAGE", 2100),
+            chip_diff: env_num("MUJINA_MINI3_CHIP_DIFF", 256),
+            max_power_w: env_num("MUJINA_MINI3_MAX_POWER_W", 800),
+            key_tp1: env_num("MUJINA_MINI3_KEY_TP1", buttons::KEY_POWER),
+            key_tp2: env_num("MUJINA_MINI3_KEY_TP2", buttons::KEY_RIGHT),
+        };
+        if !(1950..=2150).contains(&s.voltage_cv) {
+            bail!(
+                "MUJINA_MINI3_VOLTAGE {} outside 1950..2150 (10 mV)",
+                s.voltage_cv
+            );
+        }
+        if s.max_power_w > 900 {
+            bail!("MUJINA_MINI3_MAX_POWER_W {} above 900 W", s.max_power_w);
+        }
+        Ok(s)
+    }
+}
+
+/// Settings that apply while running.
+#[derive(Debug, Clone, PartialEq)]
+struct Live {
+    heater: bool,
+    freq_mhz: u32,
+    target_c: f32,
+    heater_min_mhz: u32,
+    brightness_pct: u8,
+    page_seconds: u32,
+}
+
+impl Live {
+    /// Read from variables, ignoring missing or invalid ones.
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let keys = settings::board_keys(BOARD);
+        let val = |name: &str, default: f64| -> f64 {
+            keys.iter()
+                .find(|k| k.name == name)
+                .and_then(|k| {
+                    get(k.var)
+                        .and_then(|raw| k.parse(&raw))
+                        .filter(|v| k.valid(*v))
+                })
+                .unwrap_or(default)
+        };
+        Self {
+            heater: val("mode", 0.0) == 1.0,
+            freq_mhz: (val("frequency_mhz", 300.0) as u32).min(FREQ_MAX_MHZ),
+            target_c: val("heater_target_c", 21.0) as f32,
+            heater_min_mhz: val("heater_min_frequency_mhz", 150.0) as u32,
+            brightness_pct: val("display_brightness_pct", 40.0) as u8,
+            page_seconds: val("display_page_seconds", 8.0) as u32,
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    fn from_file(f: &SettingsFile) -> Self {
+        Self::from_lookup(|k| f.values.get(k).cloned())
+    }
+}
+
+/// Persist one board setting (e.g. from the touch pads) to the settings file.
+fn persist(name: &str, value: f64) {
+    let Some(path) = settings::configured() else {
+        return;
+    };
+    let Some(key) = settings::board_keys(BOARD).iter().find(|k| k.name == name) else {
+        return;
+    };
+    let r = SettingsFile::load(&path).and_then(|mut f| {
+        f.values.insert(key.var.into(), key.format(value));
+        f.save(&path)
+    });
+    if let Err(e) = r {
+        warn!(error = %e, setting = name, "could not save setting");
+    }
+}
+
+fn file_mtime() -> Option<SystemTime> {
+    std::fs::metadata(settings::configured()?)
+        .ok()?
+        .modified()
+        .ok()
+}
+
+// ------------------------------------------------------------------ fan
+
+struct FanPwm;
+
+impl FanPwm {
+    fn init() -> io::Result<Self> {
+        let ch = format!("{PWM}/pwm{PWM_CH}");
+        if !std::path::Path::new(&ch).exists() {
+            std::fs::write(format!("{PWM}/export"), PWM_CH.to_string())?;
+        }
+        std::fs::write(format!("{ch}/period"), PWM_PERIOD_NS.to_string())?;
+        let f = Self;
+        f.set(50)?;
+        std::fs::write(format!("{ch}/enable"), "1")?;
+        Ok(f)
+    }
+
+    fn set(&self, percent: u8) -> io::Result<()> {
+        let ns = PWM_PERIOD_NS * percent.min(100) as u32 / 100;
+        std::fs::write(format!("{PWM}/pwm{PWM_CH}/duty_cycle"), ns.to_string())
+    }
+}
+
+nix::ioctl_write_ptr!(timer_set_window, b'T', 0x20, i32);
+
+/// Fan tachometer pulse counter (`/dev/timer5`, 1 s window).
+struct Tach(std::fs::File);
+
+impl Tach {
+    fn open() -> io::Result<Self> {
+        let f = std::fs::File::open(TACH)?;
+        let window: i32 = 1;
+        // SAFETY: the driver reads one int.
+        unsafe { timer_set_window(f.as_raw_fd(), &window) }.map_err(io::Error::from)?;
+        Ok(Self(f))
+    }
+
+    fn pulses_per_s(&mut self) -> io::Result<u32> {
+        use std::io::Read;
+        let mut b = [0u8; 4];
+        self.0.read_exact(&mut b)?;
+        Ok(u32::from_ne_bytes(b))
+    }
+}
+
+// ---------------------------------------------------------------- power
+
+type Psu = Arc<AsyncMutex<AvalonPsu<LinuxI2c>>>;
+
+async fn psu_off(psu: &Psu) -> Result<()> {
+    let mut p = psu.lock().await;
+    for _ in 0..10 {
+        let _ = p.set_on(false).await;
+        time::sleep(Duration::from_millis(300)).await;
+        if let Ok(false) = p.is_on().await {
+            return Ok(());
+        }
+    }
+    bail!("PSU did not confirm off")
+}
+
+/// Hashboard power for the chain worker. Runs on the worker's OS thread and
+/// never touches the async runtime (it must work while that shuts down): the
+/// i2c-dev calls complete synchronously, so a local executor drives them.
+struct Mini3Power {
+    psu: Psu,
+    gpio29: SysfsGpio,
+    voltage_cv: u16,
+    fan_floor: Arc<Mutex<u8>>,
+}
+
+impl Mini3Power {
+    fn off_blocking(&self) -> Result<()> {
+        let mut p = self.psu.blocking_lock();
+        for _ in 0..10 {
+            let _ = block_on(p.set_on(false));
+            std::thread::sleep(Duration::from_millis(300));
+            if let Ok(false) = block_on(p.is_on()) {
+                return Ok(());
+            }
+        }
+        bail!("PSU did not confirm off")
+    }
+}
+
+impl ChainPower for Mini3Power {
+    fn power_on(&mut self) -> Result<()> {
+        self.gpio29.set(false)?;
+        *self.fan_floor.lock().unwrap() = 80; // until chip temperatures arrive
+        let cv = self.voltage_cv;
+        let mut p = self.psu.blocking_lock();
+        block_on(p.set_voltage_cv(cv))?;
+        block_on(p.set_on(true))?;
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(100));
+            let s = block_on(p.status())?;
+            if s.vout_cv + 150 >= cv {
+                info!(vout = s.vout_cv as f32 / 100.0, "Hashboard rail up");
+                drop(p);
+                // Stock waits 2 s between PSU on and enumeration.
+                std::thread::sleep(Duration::from_millis(2000));
+                return Ok(());
+            }
+        }
+        bail!("hashboard rail did not come up")
+    }
+
+    fn power_off(&mut self) -> Result<()> {
+        let r = self.off_blocking();
+        *self.fan_floor.lock().unwrap() = 20;
+        r
+    }
+}
+
+// ---------------------------------------------------------------- board
+
+async fn create_board() -> Result<BackplaneConnector> {
+    let settings = Settings::from_env()?;
+    let live = Live::from_env();
+    let psu: Psu = Arc::new(AsyncMutex::new(AvalonPsu::new(
+        LinuxI2c::open("/dev/i2c-0").context("PSU I2C bus")?,
+    )));
+    let mut mcu = HashboardMcu::new(LinuxI2c::open("/dev/i2c-3").context("hashboard MCU I2C bus")?);
+
+    // Known state first: chips held, PSU off, fan running.
+    let mut ri = SysfsGpio::new(RI_GPIO)?;
+    ri.set(true)?;
+    let fan = FanPwm::init().context("fan PWM")?;
+    psu_off(&psu)
+        .await
+        .context("switching the PSU off at startup")?;
+    let psu_version = psu.lock().await.version().await.ok();
+    let mcu_version = mcu.version().await.ok();
+    info!(
+        psu = ?psu_version,
+        hashboard_mcu = ?mcu_version.map(|v| format!("{}{} {}.{}", v[0] as char, v[1] as char, v[2], v[3])),
+        mode = if live.heater { "heater" } else { "mining" },
+        freq_mhz = live.freq_mhz,
+        voltage = settings.voltage_cv as f32 / 100.0,
+        "Avalon Mini 3 board"
+    );
+
+    let info = BoardInfo {
+        model: "Avalon Mini 3".into(),
+        firmware_version: None,
+        serial_number: Some("avalon-mini3".into()),
+    };
+    let (telemetry_tx, telemetry_rx) = watch::channel(BoardTelemetry {
+        name: "avalon-mini3".into(),
+        model: info.model.clone(),
+        serial: info.serial_number.clone(),
+        ..Default::default()
+    });
+
+    let chain_tel: SharedTelemetry = Arc::new(Mutex::new(ChainTelemetry::default()));
+    let fault = Arc::new(AtomicBool::new(false));
+    let fan_floor = Arc::new(Mutex::new(20u8));
+    // Heater mode starts held until the thermostat asks for heat.
+    let control = Arc::new(ChainControl::new(live.freq_mhz));
+    control.set_hold(live.heater);
+    let power = Mini3Power {
+        psu: psu.clone(),
+        gpio29: SysfsGpio::new(GPIO29)?,
+        voltage_cv: settings.voltage_cv,
+        fan_floor: fan_floor.clone(),
+    };
+    let chain = Chain::new(SerialLink::open(CHAIN_UART).context("chain UART")?, ri);
+    let config = A3197sConfig {
+        freq_mhz: live.freq_mhz,
+        chip_difficulty: settings.chip_diff,
+        expected_chips: Some(66),
+        ..Default::default()
+    };
+    let thread = A3197sThread::spawn(
+        "Avalon Mini 3 (66x A3197S)".into(),
+        config,
+        chain,
+        Box::new(power),
+        chain_tel.clone(),
+        fault.clone(),
+        control.clone(),
+    )?;
+
+    let (key_tx, key_rx) = mpsc::channel(32);
+    let key_devices = buttons::find_devices();
+    if key_devices.is_empty() {
+        warn!("touch pads: no input devices");
+    }
+    for path in key_devices {
+        if let Err(e) = buttons::spawn_reader(path.clone(), key_tx.clone()) {
+            warn!(error = %e, path = %path.display(), "touch pad input unavailable");
+        }
+    }
+    drop(key_tx);
+    let matrix = Matrix::open()
+        .map_err(|e| warn!(error = %e, "LED matrix unavailable"))
+        .ok();
+
+    let cancel = CancellationToken::new();
+    let monitor = tokio::spawn(monitor(Monitor {
+        s: settings.clone(),
+        live,
+        psu: psu.clone(),
+        mcu,
+        fan,
+        fan_floor,
+        chain: chain_tel,
+        control,
+        fault,
+        telemetry_tx,
+        matrix,
+        key_rx,
+        cancel: cancel.clone(),
+    }));
+
+    let shutdown = Box::pin(async move {
+        cancel.cancel();
+        let _ = monitor.await;
+        if let Err(e) = psu_off(&psu).await {
+            error!(error = %e, "Avalon Mini 3: PSU off at shutdown failed");
+        }
+        let _ = SysfsGpio::new(RI_GPIO).and_then(|mut g| g.set(true));
+        if let Ok(mut m) = Matrix::open() {
+            let _ = m.show(&Frame::default(), 0);
+        }
+    });
+
+    Ok(BackplaneConnector {
+        info,
+        threads: vec![Box::new(thread) as Box<dyn HashThread>],
+        telemetry_rx,
+        shutdown: Some(shutdown),
+    })
+}
+
+/// Fan duty for the hottest chip: 40 % at 55 C rising 3 %/C to 100 %;
+/// `floor` until chip temperatures are known.
+fn fan_duty(max_chip: Option<f32>, floor: u8) -> u8 {
+    match max_chip {
+        Some(t) => (40.0 + (t - 55.0) * 3.0).clamp(40.0, 100.0) as u8,
+        None => floor.min(100),
+    }
+}
+
+/// Short code for a safety trip, shown on the display.
+fn trip_code(why: &str) -> &'static str {
+    if why.contains("power") {
+        "PWR"
+    } else if why.contains("fan") {
+        "FAN"
+    } else if why.contains("temperature") {
+        "HOT"
+    } else {
+        "PSU"
+    }
+}
+
+struct Monitor {
+    s: Settings,
+    live: Live,
+    psu: Psu,
+    mcu: HashboardMcu<LinuxI2c>,
+    fan: FanPwm,
+    fan_floor: Arc<Mutex<u8>>,
+    chain: SharedTelemetry,
+    control: Arc<ChainControl>,
+    fault: Arc<AtomicBool>,
+    telemetry_tx: watch::Sender<BoardTelemetry>,
+    matrix: Option<Matrix>,
+    key_rx: mpsc::Receiver<KeyEvent>,
+    cancel: CancellationToken,
+}
+
+/// Display and touch-pad state.
+struct Ui {
+    page: usize,
+    page_since: Instant,
+    on: bool,
+    /// Heater target being edited, and the last touch.
+    editing: Option<(f32, Instant)>,
+    message: Option<(Frame, Instant)>,
+    paused: bool,
+}
+
+async fn monitor(m: Monitor) {
+    let Monitor {
+        s,
+        mut live,
+        psu,
+        mut mcu,
+        fan,
+        fan_floor,
+        chain,
+        control,
+        fault,
+        telemetry_tx,
+        mut matrix,
+        mut key_rx,
+        cancel,
+    } = m;
+    let mut tach = Tach::open()
+        .map_err(|e| warn!(error = %e, "fan tachometer unavailable"))
+        .ok();
+    let mut slow = time::interval(Duration::from_secs(1));
+    slow.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut fast = time::interval(Duration::from_millis(250));
+    fast.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let t0 = Instant::now();
+    let mut failures = 0u32;
+    let mut stalled_s = 0u32;
+    let mut last_shares = 0u64;
+    let mut hashrate = 0f64;
+    let mut room: Option<f32> = None;
+    let mut thermostat = Thermostat::default();
+    let mut trip_shown: Option<&'static str> = None;
+    let mut mtime = file_mtime();
+    let mut ui = Ui {
+        page: 0,
+        page_since: Instant::now(),
+        on: true,
+        editing: None,
+        message: None,
+        paused: false,
+    };
+    let mut gestures = Gestures::new(&[s.key_tp1, s.key_tp2], &[s.key_tp2]);
+    let mut last_view: Option<View> = None;
+    let mut ticks = 0u64;
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            Some(ev) = key_rx.recv() => {
+                debug!(code = ev.code, pressed = ev.pressed, "touch pad");
+                if let Some(g) = gestures.event(ev) {
+                    on_gesture(g, &s, &mut live, &mut ui, &mut thermostat);
+                }
+                continue;
+            }
+            _ = fast.tick() => {
+                if let Some(g) = gestures.tick(Instant::now()) {
+                    on_gesture(g, &s, &mut live, &mut ui, &mut thermostat);
+                }
+                if let Some((target, last)) = ui.editing
+                    && last.elapsed() > Duration::from_secs(5)
+                {
+                    finish_edit(target, &mut live, &mut ui);
+                }
+                if let (Some(mx), Some(v)) = (matrix.as_mut(), last_view.as_ref()) {
+                    let blink = (t0.elapsed().as_millis() / 500).is_multiple_of(2);
+                    let frame = if !ui.on {
+                        Frame::default()
+                    } else if let Some((target, _)) = ui.editing {
+                        display::render_target(target, blink)
+                    } else if let Some((f, until)) = ui.message.as_ref().filter(|(_, u)| Instant::now() < *u) {
+                        let _ = until;
+                        f.clone()
+                    } else {
+                        if live.page_seconds > 0
+                            && ui.page_since.elapsed() >= Duration::from_secs(live.page_seconds as u64)
+                        {
+                            ui.page += 1;
+                            ui.page_since = Instant::now();
+                        }
+                        display::render(v, ui.page, blink)
+                    };
+                    let bright = (live.brightness_pct as u32 * 255 / 100) as u8;
+                    if let Err(e) = mx.show(&frame, bright) {
+                        warn!(error = %e, "LED matrix write failed; display off");
+                        matrix = None;
+                    }
+                }
+                continue;
+            }
+            _ = slow.tick() => {}
+        }
+        ticks += 1;
+
+        // Live settings from the file (UI / API changes).
+        if ticks.is_multiple_of(5) {
+            let now_mtime = file_mtime();
+            if now_mtime != mtime {
+                mtime = now_mtime;
+                if let Some(Ok(f)) = settings::configured().map(|p| SettingsFile::load(&p)) {
+                    let new = Live::from_file(&f);
+                    if new != live {
+                        if new.heater != live.heater {
+                            thermostat = Thermostat::default();
+                        }
+                        info!(?new, "Avalon Mini 3: settings changed");
+                        live = new;
+                    }
+                }
+            }
+        }
+
+        let status = psu.lock().await.status().await;
+        let board_t = mcu.board_temp().await.ok();
+        let tel = chain.lock().unwrap().clone();
+        let rpm = tach
+            .as_mut()
+            .and_then(|t| t.pulses_per_s().ok())
+            .map(|p| p * 60 / TACH_PULSES_PER_REV);
+        let max_chip = tel.max_temp();
+        match inlet::read() {
+            Ok(Some(t)) => room = Some(room.map_or(t, |r| r * 0.9 + t * 0.1)),
+            Ok(None) => room = None,
+            Err(e) => {
+                if ticks % 60 == 1 {
+                    warn!(error = %e, "intake temperature unavailable");
+                }
+                room = None;
+            }
+        }
+
+        // ---- safety
+        let mut trip: Option<String> = None;
+        match &status {
+            Ok(st) => {
+                failures = 0;
+                if st.pout_w > s.max_power_w {
+                    trip = Some(format!(
+                        "output power {} W > {} W",
+                        st.pout_w, s.max_power_w
+                    ));
+                } else if st.on && st.error != 0 {
+                    trip = Some(format!("PSU error code {:#06x}", st.error));
+                }
+                if st.on && rpm == Some(0) {
+                    stalled_s += 1;
+                    if stalled_s >= 5 {
+                        trip = Some("fan stalled".into());
+                    }
+                } else {
+                    stalled_s = 0;
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                warn!(error = %e, "PSU telemetry read failed");
+                if failures >= 3 {
+                    trip = Some("PSU telemetry lost".into());
+                }
+            }
+        }
+        if let Some(t) = max_chip.filter(|&t| t > CHIP_TEMP_MAX_C) {
+            trip = Some(format!("chip temperature {t:.1} C > {CHIP_TEMP_MAX_C} C"));
+        }
+        if let Some(t) = board_t.filter(|&t| t > BOARD_TEMP_MAX_C) {
+            trip = Some(format!(
+                "hashboard temperature {t:.1} C > {BOARD_TEMP_MAX_C} C"
+            ));
+        }
+        let psu_on = status.as_ref().is_ok_and(|st| st.on);
+        let running = psu_on || tel.running;
+        if let Some(why) = trip.filter(|_| running || fault.load(Ordering::SeqCst)) {
+            if !fault.swap(true, Ordering::SeqCst) {
+                error!(reason = %why, "Avalon Mini 3 SAFETY TRIP: switching the hashboard off");
+                trip_shown = Some(trip_code(&why));
+            }
+            let _ = fan.set(100);
+            if let Err(e) = psu_off(&psu).await {
+                error!(error = %e, "PSU off after safety trip failed");
+            }
+        } else if !fault.load(Ordering::SeqCst) {
+            let floor = *fan_floor.lock().unwrap();
+            let duty = if tel.running {
+                fan_duty(max_chip, floor)
+            } else if board_t.is_some_and(|t| t > 45.0) {
+                40 // cool down after stopping
+            } else {
+                floor
+            };
+            let _ = fan.set(duty);
+        }
+
+        // ---- mode: mining (always on) or heater (thermostat)
+        let now_s = t0.elapsed().as_secs_f64();
+        let (hold, freq, output) = if live.heater {
+            let d = thermostat.update(
+                now_s,
+                room,
+                live.target_c,
+                live.heater_min_mhz,
+                live.freq_mhz,
+            );
+            (ui.paused || !d.run, d.frequency_mhz, d.output)
+        } else {
+            (ui.paused, live.freq_mhz, 0.0)
+        };
+        control.set_frequency(freq.min(FREQ_MAX_MHZ));
+        control.set_hold(hold);
+
+        // ---- hashrate (~10 s average of chip shares)
+        let dshares = tel.shares.saturating_sub(last_shares);
+        last_shares = tel.shares;
+        let inst = dshares as f64 * s.chip_diff as f64 * 4294967296.0;
+        hashrate = if tel.running {
+            hashrate * 0.9 + inst * 0.1
+        } else {
+            0.0
+        };
+
+        let state = if fault.load(Ordering::SeqCst) {
+            State::Fault
+        } else if ui.paused {
+            State::Paused
+        } else if hold {
+            State::Idle
+        } else if !tel.running {
+            State::Starting
+        } else {
+            State::Running
+        };
+        last_view = Some(View {
+            heater: live.heater,
+            state,
+            fault: trip_shown.unwrap_or("ERR"),
+            hashrate_ths: (hashrate > 0.0).then_some(hashrate / 1e12),
+            power_w: status.as_ref().ok().filter(|st| st.on).map(|st| st.pout_w),
+            chip_c: max_chip,
+            room_c: room,
+            target_c: live.target_c,
+            output,
+            progress: if freq > 0 {
+                tel.freq_mhz as f32 / freq as f32
+            } else {
+                0.0
+            },
+        });
+
+        telemetry_tx.send_modify(|t| {
+            t.fans = vec![Fan {
+                name: "fan".into(),
+                rpm,
+                percent: None,
+                target_percent: None,
+            }];
+            t.temperatures = vec![
+                TemperatureSensor {
+                    name: "intake".into(),
+                    temperature: room.map(Temperature::from_celsius),
+                },
+                TemperatureSensor {
+                    name: "hashboard".into(),
+                    temperature: board_t.map(Temperature::from_celsius),
+                },
+                TemperatureSensor {
+                    name: "chip-max".into(),
+                    temperature: max_chip.map(Temperature::from_celsius),
+                },
+            ];
+            t.powers = match &status {
+                Ok(st) => vec![
+                    PowerMeasurement {
+                        name: "hashboard".into(),
+                        voltage_v: Some(st.vout_cv as f32 / 100.0),
+                        current_a: Some(st.iout_a as f32),
+                        power_w: Some(st.pout_w as f32),
+                    },
+                    PowerMeasurement {
+                        name: "input".into(),
+                        voltage_v: Some(st.vin_cv as f32 / 100.0),
+                        current_a: None,
+                        power_w: None,
+                    },
+                ],
+                Err(_) => Vec::new(),
+            };
+            t.threads = vec![ThreadTelemetry {
+                name: "chain".into(),
+                hashrate: hashrate as u64,
+                is_active: tel.running,
+            }];
+        });
+    }
+    if let Some(mx) = matrix.as_mut() {
+        let _ = mx.show(&Frame::default(), 0);
+    }
+}
+
+fn finish_edit(target: f32, live: &mut Live, ui: &mut Ui) {
+    ui.editing = None;
+    if target != live.target_c {
+        live.target_c = target;
+        persist("heater_target_c", target as f64);
+        info!(target, "Avalon Mini 3: heater target set on the device");
+    }
+}
+
+fn on_gesture(g: Gesture, s: &Settings, live: &mut Live, ui: &mut Ui, thermostat: &mut Thermostat) {
+    use display::{AMBER, ORANGE, WHITE, render_message};
+    let (tp1, tp2) = (s.key_tp1, s.key_tp2);
+    debug!(?g, "touch pad gesture");
+    if !ui.on && !matches!(g, Gesture::Click(c) if c == tp1) {
+        ui.on = true; // any touch wakes the display
+        return;
+    }
+    if let Some((target, _)) = ui.editing {
+        let step = |t: f32, d: f32| (t + d).clamp(5.0, 30.0);
+        match g {
+            Gesture::Click(c) if c == tp1 => {
+                ui.editing = Some((step(target, -0.5), Instant::now()))
+            }
+            Gesture::Click(c) if c == tp2 => ui.editing = Some((step(target, 0.5), Instant::now())),
+            Gesture::Double(c) if c == tp2 => {
+                ui.editing = Some((step(target, 1.0), Instant::now()))
+            }
+            _ => finish_edit(target, live, ui),
+        }
+        return;
+    }
+    let msg = |f: Frame| Some((f, Instant::now() + Duration::from_secs(2)));
+    match g {
+        Gesture::Click(c) if c == tp1 => ui.on = !ui.on,
+        Gesture::Hold(c) if c == tp1 => {
+            ui.paused = !ui.paused;
+            info!(paused = ui.paused, "Avalon Mini 3: paused on the device");
+            ui.message = msg(if ui.paused {
+                render_message("PAUSE", "", AMBER)
+            } else {
+                render_message("RUN", "", WHITE)
+            });
+        }
+        Gesture::Click(c) if c == tp2 => {
+            ui.page += 1;
+            ui.page_since = Instant::now();
+        }
+        Gesture::Double(c) if c == tp2 => {
+            live.heater = !live.heater;
+            *thermostat = Thermostat::default();
+            persist("mode", if live.heater { 1.0 } else { 0.0 });
+            ui.page = 0;
+            ui.message = msg(if live.heater {
+                render_message("HEAT", "MODE", ORANGE)
+            } else {
+                render_message("MINE", "MODE", WHITE)
+            });
+            info!(
+                heater = live.heater,
+                "Avalon Mini 3: mode switched on the device"
+            );
+        }
+        Gesture::Hold(c) if c == tp2 && live.heater => {
+            ui.editing = Some((live.target_c, Instant::now()));
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_settings_from_file() {
+        let f = SettingsFile::parse(
+            "MUJINA_MINI3_MODE='heater'\nMUJINA_MINI3_HEATER_TARGET='21.5'\nMUJINA_MINI3_FREQ='999'\n",
+        );
+        let l = Live::from_file(&f);
+        assert!(l.heater);
+        assert_eq!(l.target_c, 21.5);
+        assert_eq!(l.freq_mhz, 300); // invalid value ignored
+        assert_eq!(l.brightness_pct, 40);
+    }
+
+    #[test]
+    fn fan_curve() {
+        assert_eq!(fan_duty(None, 80), 80);
+        assert_eq!(fan_duty(Some(40.0), 30), 40);
+        assert_eq!(fan_duty(Some(65.0), 30), 70);
+        assert_eq!(fan_duty(Some(90.0), 30), 100);
+    }
+}
