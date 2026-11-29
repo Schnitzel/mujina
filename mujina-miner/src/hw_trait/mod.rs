@@ -8,6 +8,7 @@
 pub mod adc;
 pub mod gpio;
 pub mod i2c;
+pub mod linux_i2c;
 pub mod rgb_led;
 
 // Re-export traits
