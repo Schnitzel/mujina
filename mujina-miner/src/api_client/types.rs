@@ -122,6 +122,17 @@ pub struct ThreadTelemetry {
     /// the board does not report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_nonces: Option<u64>,
+    /// Chips that answered a recent per-chip read (the board's own check;
+    /// how recent is board-specific). Left out when unknown, e.g. while
+    /// the chain is stopped or has only just started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_chips: Option<u16>,
+    /// Total chips expected on this chain; the Avalon Mini 3 reports the
+    /// chips found when the chain was last brought up, kept while it is
+    /// stopped. Left out before the first bring-up and by boards that
+    /// don't report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_chips: Option<u16>,
 }
 
 /// Writable fields for `PATCH /api/v0/miner`.
@@ -264,6 +275,8 @@ mod tests {
             hardware_errors: None,
             link_errors: None,
             stale_nonces: None,
+            active_chips: None,
+            expected_chips: None,
         }
     }
 
@@ -295,5 +308,31 @@ mod tests {
         assert_eq!(back.hardware_errors, Some(1));
         assert_eq!(back.link_errors, Some(2));
         assert_eq!(back.stale_nonces, Some(3));
+    }
+
+    #[test]
+    fn thread_telemetry_coverage_omitted_when_none() {
+        let json = serde_json::to_value(thread_telemetry()).unwrap();
+        for key in ["active_chips", "expected_chips"] {
+            assert!(json.get(key).is_none(), "{key} present in {json}");
+        }
+        let back: ThreadTelemetry = serde_json::from_value(json).unwrap();
+        assert_eq!(back.active_chips, None);
+        assert_eq!(back.expected_chips, None);
+    }
+
+    #[test]
+    fn thread_telemetry_coverage_round_trip() {
+        let thread = ThreadTelemetry {
+            active_chips: Some(65),
+            expected_chips: Some(66),
+            ..thread_telemetry()
+        };
+        let json = serde_json::to_value(&thread).unwrap();
+        assert_eq!(json["active_chips"], 65);
+        assert_eq!(json["expected_chips"], 66);
+        let back: ThreadTelemetry = serde_json::from_value(json).unwrap();
+        assert_eq!(back.active_chips, Some(65));
+        assert_eq!(back.expected_chips, Some(66));
     }
 }

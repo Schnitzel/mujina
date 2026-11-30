@@ -105,6 +105,14 @@ target), `link_errors` (read errors on the link to the chips) and
 rise in normal operation as new jobs replace old work). Boards that
 don't report them leave them out.
 
+A board's threads may also report `active_chips` (chips that
+answered a recent per-chip read) and `expected_chips` (total chips
+expected on the chain). A gap between them means chips have gone
+silent, rather than all chips slowing down. `active_chips` is left
+out while the chain is stopped or has only just started, so
+`expected_chips` alone means one or the other. Boards that don't
+report them leave them out.
+
 ### Sources
 
 | Method | Path              | Description          |

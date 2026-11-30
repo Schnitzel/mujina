@@ -106,6 +106,13 @@ const CHIP_TEMP_MAX_C: f32 = 95.0;
 const BOARD_TEMP_MAX_C: f32 = 80.0;
 /// Highest frequency any setting may ask for (tested range).
 const FREQ_MAX_MHZ: u32 = 500;
+/// Polling passes within which a chip must answer to count as active.
+///
+/// The driver reads every chip's nonce FIFO on every pass anyway, so
+/// this is an exact per-chip check with no extra link traffic; it is
+/// not a share count. 16 passes keep a healthy chain under one false
+/// drop a year with up to 20 % missed reads.
+const ACTIVE_CHIP_PASSES: u64 = 16;
 
 /// Settings fixed for the daemon's lifetime.
 #[derive(Debug, Clone)]
@@ -515,6 +522,25 @@ fn trip_code(why: &str) -> &'static str {
     }
 }
 
+/// Active and expected chips on the chain.
+///
+/// Expected is the count found at the last bring-up, kept while the
+/// chain is stopped. Active is left out unless the chain is running and
+/// has completed [`ACTIVE_CHIP_PASSES`] passes.
+fn chip_coverage(tel: &ChainTelemetry) -> (Option<u16>, Option<u16>) {
+    let expected = u16::try_from(tel.chips).ok().filter(|&n| n > 0);
+    let active = (tel.running && tel.passes >= ACTIVE_CHIP_PASSES)
+        .then(|| {
+            tel.chip_answered
+                .iter()
+                .flatten()
+                .filter(|&&a| a + ACTIVE_CHIP_PASSES >= tel.passes)
+                .count()
+        })
+        .and_then(|n| u16::try_from(n).ok());
+    (active, expected)
+}
+
 struct Monitor {
     s: Settings,
     live: Live,
@@ -918,6 +944,7 @@ async fn monitor(m: Monitor) {
                 ],
                 Err(_) => Vec::new(),
             };
+            let (active_chips, expected_chips) = chip_coverage(&tel);
             t.threads = vec![ThreadTelemetry {
                 name: "chain".into(),
                 hashrate: hashrate as u64,
@@ -925,6 +952,8 @@ async fn monitor(m: Monitor) {
                 hardware_errors: Some(tel.hw_errors),
                 link_errors: Some(tel.link_errors),
                 stale_nonces: Some(tel.stale_nonces),
+                active_chips,
+                expected_chips,
             }];
             t.status = Some(BoardStatus {
                 state: match state {
@@ -1056,5 +1085,64 @@ mod tests {
         for p in 0..=100u8 {
             assert_eq!(duty_percent((PWM_PERIOD_NS * p as u32 / 100) as u64), p);
         }
+    }
+
+    const K: u64 = ACTIVE_CHIP_PASSES;
+
+    /// A running 4-chip chain after `passes` passes; chip i last answered
+    /// in pass `answered[i]`.
+    fn chain(passes: u64, answered: [Option<u64>; 4]) -> ChainTelemetry {
+        ChainTelemetry {
+            chips: 4,
+            running: true,
+            passes,
+            chip_answered: answered.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn chip_coverage_none_before_k_passes() {
+        assert_eq!(chip_coverage(&chain(K - 1, [Some(K - 1); 4])).0, None);
+    }
+
+    #[test]
+    fn chip_coverage_counts_all_answered() {
+        assert_eq!(chip_coverage(&chain(K, [Some(K); 4])), (Some(4), Some(4)));
+    }
+
+    #[test]
+    fn chip_coverage_drops_chip_silent_k_passes() {
+        let p = 3 * K;
+        // Silent for the last K completed passes: dropped.
+        let tel = chain(p, [Some(p), Some(p), Some(p), Some(p - K - 1)]);
+        assert_eq!(chip_coverage(&tel).0, Some(3));
+        // Answered within the last K completed passes: still active.
+        let tel = chain(p, [Some(p), Some(p), Some(p), Some(p - K)]);
+        assert_eq!(chip_coverage(&tel).0, Some(4));
+        // Never answered: not active.
+        let tel = chain(p, [Some(p), Some(p), Some(p), None]);
+        assert_eq!(chip_coverage(&tel).0, Some(3));
+    }
+
+    #[test]
+    fn chip_coverage_keeps_chip_after_one_miss() {
+        let p = 3 * K;
+        let tel = chain(p, [Some(p), Some(p), Some(p), Some(p - 2)]);
+        assert_eq!(chip_coverage(&tel).0, Some(4));
+    }
+
+    #[test]
+    fn chip_coverage_expected_none_before_first_bring_up() {
+        assert_eq!(chip_coverage(&ChainTelemetry::default()), (None, None));
+    }
+
+    #[test]
+    fn chip_coverage_expected_kept_while_stopped() {
+        let tel = ChainTelemetry {
+            running: false,
+            ..chain(K, [Some(K); 4])
+        };
+        assert_eq!(chip_coverage(&tel), (None, Some(4)));
     }
 }
