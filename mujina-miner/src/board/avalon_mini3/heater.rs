@@ -43,6 +43,65 @@ pub fn ceiling_mhz(cv: u16) -> u32 {
     RAIL.iter().rev().find(|(_, v)| *v <= cv).map_or(0, |r| r.0)
 }
 
+/// Fan duty while sampling the room with the heater off, %.
+pub const SAMPLE_DUTY: u8 = 50;
+/// Seconds of fan after the chain stops, to clear the hashboard's heat.
+pub const PURGE_S: f64 = 180.0;
+/// Seconds between room samples while the heater is off.
+pub const SAMPLE_EVERY_S: f64 = 600.0;
+/// Seconds of fan per sample; the reading is taken at the end.
+pub const SAMPLE_S: f64 = 60.0;
+
+/// The room temperature while the heater is off.
+///
+/// With the chain stopped the fan idles and the intake sensor warms up from
+/// the hashboard (measured: 22.3 C to 25.1 C within 10 minutes, then an hour
+/// to come back), so it reads the miner rather than the room. While the
+/// chain runs, the fan pulls room air past the sensor and the reading is
+/// good. So: keep the last reading from while the chain ran, purge the heat
+/// with the fan for a few minutes after it stops, and refresh the value with
+/// a short fan burst every few minutes, read at the end of the burst.
+#[derive(Debug, Clone, Default)]
+pub struct RoomSampler {
+    stopped_s: Option<f64>,
+    held: Option<f32>,
+}
+
+impl RoomSampler {
+    /// The value held while the heater is off.
+    pub fn room_held(&self) -> Option<f32> {
+        self.held
+    }
+
+    /// Room estimate and a fan duty to apply (purge or sample) for the
+    /// intake `reading` at `now_s`, with the chain `running` or not.
+    pub fn update(
+        &mut self,
+        now_s: f64,
+        running: bool,
+        reading: Option<f32>,
+    ) -> (Option<f32>, Option<u8>) {
+        if running {
+            self.stopped_s = None;
+            self.held = reading;
+            return (reading, None);
+        }
+        let since = now_s - *self.stopped_s.get_or_insert(now_s);
+        let room = self.held.or(reading);
+        if since < PURGE_S {
+            return (room, Some(SAMPLE_DUTY));
+        }
+        let phase = (since - PURGE_S) % SAMPLE_EVERY_S;
+        if phase < SAMPLE_EVERY_S - SAMPLE_S {
+            return (room, None);
+        }
+        if phase >= SAMPLE_EVERY_S - 2.0 && reading.is_some() {
+            self.held = reading;
+        }
+        (self.held.or(reading), Some(SAMPLE_DUTY))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Demand {
     pub run: bool,
@@ -138,6 +197,38 @@ mod tests {
         assert!(t.update(700.0, Some(20.5), 21.0, 150, 300).run);
         // Sensor lost: stop.
         assert!(!t.update(800.0, None, 21.0, 150, 300).run);
+    }
+
+    #[test]
+    fn room_is_held_and_sampled_while_off() {
+        let mut s = RoomSampler::default();
+        // Running: the reading is the room.
+        assert_eq!(s.update(0.0, true, Some(22.0)), (Some(22.0), None));
+        // Stopped: purge with the fan, keep the last running value.
+        assert_eq!(
+            s.update(1.0, false, Some(23.0)),
+            (Some(22.0), Some(SAMPLE_DUTY))
+        );
+        // Quiet after the purge; still the held value although the sensor warms.
+        assert_eq!(
+            s.update(1.0 + PURGE_S + 10.0, false, Some(25.0)),
+            (Some(22.0), None)
+        );
+        // The burst at the end of the period: fan on, then the new reading.
+        let burst = 1.0 + PURGE_S + SAMPLE_EVERY_S - SAMPLE_S + 5.0;
+        assert_eq!(
+            s.update(burst, false, Some(23.5)),
+            (Some(22.0), Some(SAMPLE_DUTY))
+        );
+        let end = 1.0 + PURGE_S + SAMPLE_EVERY_S - 1.0;
+        assert_eq!(
+            s.update(end, false, Some(21.4)),
+            (Some(21.4), Some(SAMPLE_DUTY))
+        );
+        assert_eq!(s.update(end + 30.0, false, Some(24.0)), (Some(21.4), None));
+        // No value yet (started while off): use the reading.
+        let mut s = RoomSampler::default();
+        assert_eq!(s.update(0.0, false, Some(20.0)).0, Some(20.0));
     }
 
     #[test]

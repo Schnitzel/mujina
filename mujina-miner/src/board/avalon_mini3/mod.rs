@@ -81,7 +81,7 @@ use crate::{
 };
 use buttons::{Gesture, Gestures, KeyEvent};
 use display::{Frame, Matrix, State, View};
-use heater::Thermostat;
+use heater::{RoomSampler, Thermostat};
 
 inventory::submit! {
     VirtualBoardDescriptor {
@@ -557,6 +557,7 @@ async fn monitor(m: Monitor) {
     let mut hashrate = 0f64;
     let mut room: Option<f32> = None;
     let mut thermostat = Thermostat::default();
+    let mut sampler = RoomSampler::default();
     let mut trip_shown: Option<&'static str> = None;
     let mut trip_reason: Option<String> = None;
     let mut mtime = file_mtime();
@@ -669,6 +670,23 @@ async fn monitor(m: Monitor) {
                 room = None;
             }
         }
+        // In heater mode the room is held and sampled while the chain is
+        // off: the idle intake sensor warms up from the hashboard.
+        let now_s = t0.elapsed().as_secs_f64();
+        let (room_est, sample_duty) = if live.heater {
+            let held = sampler.room_held();
+            let r = sampler.update(now_s, tel.running, room);
+            if !tel.running && sampler.room_held() != held {
+                info!(
+                    room = r.0,
+                    "Avalon Mini 3: room sampled with the heater off"
+                );
+            }
+            r
+        } else {
+            sampler = RoomSampler::default();
+            (room, None)
+        };
 
         // ---- safety
         let mut trip: Option<String> = None;
@@ -729,15 +747,14 @@ async fn monitor(m: Monitor) {
             } else {
                 floor
             };
-            let _ = fan.set(duty);
+            let _ = fan.set(sample_duty.map_or(duty, |d| d.max(duty)));
         }
 
         // ---- mode: mining (always on) or heater (thermostat)
-        let now_s = t0.elapsed().as_secs_f64();
         let (hold, freq, output) = if live.heater {
             let d = thermostat.update(
                 now_s,
-                room,
+                room_est,
                 live.target_c,
                 live.heater_min_mhz,
                 live.heater_max_mhz,
@@ -831,7 +848,7 @@ async fn monitor(m: Monitor) {
             hashrate_ths: (hashrate > 0.0).then_some(hashrate / 1e12),
             power_w: status.as_ref().ok().filter(|st| st.on).map(|st| st.pout_w),
             chip_c: max_chip,
-            room_c: room,
+            room_c: room_est,
             target_c: live.target_c,
             output,
             progress: if freq > 0 {
@@ -851,7 +868,7 @@ async fn monitor(m: Monitor) {
             t.temperatures = vec![
                 TemperatureSensor {
                     name: "intake".into(),
-                    temperature: room.map(Temperature::from_celsius),
+                    temperature: room_est.map(Temperature::from_celsius),
                 },
                 TemperatureSensor {
                     name: "hashboard".into(),
@@ -859,7 +876,10 @@ async fn monitor(m: Monitor) {
                 },
                 TemperatureSensor {
                     name: "chip-max".into(),
-                    temperature: max_chip.map(Temperature::from_celsius),
+                    // Chip readings are stale once the chain stops.
+                    temperature: max_chip
+                        .filter(|_| tel.running)
+                        .map(Temperature::from_celsius),
                 },
             ];
             t.powers = match &status {
