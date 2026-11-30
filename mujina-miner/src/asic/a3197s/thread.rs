@@ -452,6 +452,7 @@ impl<L: Link, P: RiPin> Worker<L, P> {
         let mut t = self.telemetry.lock().unwrap();
         t.running = false;
         t.freq_mhz = 0;
+        t.link_errors = self.chain.stats.read_errors;
     }
 
     fn set_active(&self, active: bool) {
