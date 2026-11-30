@@ -472,6 +472,7 @@ impl BitaxeMonitor {
                 },
             ],
             threads: Vec::new(), // TODO: populate from hash thread telemetry
+            status: None,
         });
 
         // Periodic log

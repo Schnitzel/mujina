@@ -16,7 +16,7 @@
 //! | `MUJINA_MINI3_FREQ`            | 300     | chip frequency, MHz; heater maximum (live) |
 //! | `MUJINA_MINI3_HEATER_TARGET`   | 21      | heater room target, C (live)          |
 //! | `MUJINA_MINI3_HEATER_MIN_FREQ` | 150     | heater minimum frequency, MHz (live)  |
-//! | `MUJINA_MINI3_BRIGHTNESS`      | 40      | display brightness, % (live)          |
+//! | `MUJINA_MINI3_BRIGHTNESS`      | 10      | display brightness, % (live)          |
 //! | `MUJINA_MINI3_PAGE_SECONDS`    | 8       | display page rotation, s; 0 = manual (live) |
 //! | `MUJINA_MINI3_VOLTAGE`         | 2100    | hashboard rail, 10 mV (1950..2150)    |
 //! | `MUJINA_MINI3_CHIP_DIFF`       | 256     | chip nonce filter difficulty          |
@@ -54,7 +54,8 @@ use tokio_util::sync::CancellationToken;
 use super::{BackplaneConnector, BoardInfo, VirtualBoardDescriptor};
 use crate::{
     api_client::types::{
-        BoardTelemetry, Fan, PowerMeasurement, TemperatureSensor, ThreadTelemetry,
+        BoardStatus, BoardTelemetry, Fan, HeaterStatus, PowerMeasurement, TemperatureSensor,
+        ThreadTelemetry,
     },
     asic::{
         a3197s::{
@@ -176,7 +177,7 @@ impl Live {
             freq_mhz: (val("frequency_mhz", 300.0) as u32).min(FREQ_MAX_MHZ),
             target_c: val("heater_target_c", 21.0) as f32,
             heater_min_mhz: val("heater_min_frequency_mhz", 150.0) as u32,
-            brightness_pct: val("display_brightness_pct", 40.0) as u8,
+            brightness_pct: val("display_brightness_pct", 10.0) as u8,
             page_seconds: val("display_page_seconds", 8.0) as u32,
         }
     }
@@ -539,6 +540,7 @@ async fn monitor(m: Monitor) {
     let mut room: Option<f32> = None;
     let mut thermostat = Thermostat::default();
     let mut trip_shown: Option<&'static str> = None;
+    let mut trip_reason: Option<String> = None;
     let mut mtime = file_mtime();
     let mut ui = Ui {
         page: 0,
@@ -691,6 +693,7 @@ async fn monitor(m: Monitor) {
             if !fault.swap(true, Ordering::SeqCst) {
                 error!(reason = %why, "Avalon Mini 3 SAFETY TRIP: switching the hashboard off");
                 trip_shown = Some(trip_code(&why));
+                trip_reason = Some(why.clone());
             }
             let _ = fan.set(100);
             if let Err(e) = psu_off(&psu).await {
@@ -806,6 +809,24 @@ async fn monitor(m: Monitor) {
                 hashrate: hashrate as u64,
                 is_active: tel.running,
             }];
+            t.status = Some(BoardStatus {
+                state: match state {
+                    State::Starting => "starting",
+                    State::Running => "running",
+                    State::Paused => "paused",
+                    State::Idle => "idle",
+                    State::Fault => "fault",
+                }
+                .into(),
+                mode: Some(if live.heater { "heater" } else { "mining" }.into()),
+                fault: trip_reason.clone().filter(|_| state == State::Fault),
+                frequency_mhz: (tel.running && tel.freq_mhz > 0).then_some(tel.freq_mhz),
+                target_frequency_mhz: Some(freq.min(FREQ_MAX_MHZ)),
+                heater: live.heater.then_some(HeaterStatus {
+                    target_c: live.target_c,
+                    output,
+                }),
+            });
         });
     }
     if let Some(mx) = matrix.as_mut() {
@@ -895,7 +916,7 @@ mod tests {
         assert!(l.heater);
         assert_eq!(l.target_c, 21.5);
         assert_eq!(l.freq_mhz, 300); // invalid value ignored
-        assert_eq!(l.brightness_pct, 40);
+        assert_eq!(l.brightness_pct, 10);
     }
 
     #[test]

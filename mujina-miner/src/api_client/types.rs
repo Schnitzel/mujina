@@ -33,6 +33,40 @@ pub struct BoardTelemetry {
     pub temperatures: Vec<TemperatureSensor>,
     pub powers: Vec<PowerMeasurement>,
     pub threads: Vec<ThreadTelemetry>,
+    /// What the board is doing, for boards that report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<BoardStatus>,
+}
+
+/// What a board is doing and why.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, ToSchema)]
+pub struct BoardStatus {
+    /// `starting`, `running`, `idle` (stopped by the board, e.g. a heater
+    /// that is warm enough), `paused` (on the device) or `fault`.
+    pub state: String,
+    /// Operating mode, e.g. `mining` or `heater`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Why the board stopped, when `state` is `fault`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<String>,
+    /// Chip frequency now, MHz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_mhz: Option<u32>,
+    /// Chip frequency the board is moving to, MHz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_frequency_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heater: Option<HeaterStatus>,
+}
+
+/// Thermostat state of a board in heater mode.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, ToSchema)]
+pub struct HeaterStatus {
+    /// Room temperature the heater holds, C.
+    pub target_c: f32,
+    /// Heating output, 0 to 1.
+    pub output: f32,
 }
 
 /// Fan status.

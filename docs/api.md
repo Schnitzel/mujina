@@ -92,6 +92,12 @@ table is a summary and may not be exhaustive.
 | GET    | `/boards`         | List connected boards |
 | GET    | `/boards/{name}`  | Single board detail   |
 
+A board may also report a `status` object: its `state` (`starting`,
+`running`, `idle`, `paused` or `fault`), `mode`, the `fault` reason,
+the chip frequency now and the one it is moving to, and, in heater
+mode, the heater's `target_c` and `output` (0--1). Boards that don't
+report it leave it out.
+
 ### Sources
 
 | Method | Path              | Description          |

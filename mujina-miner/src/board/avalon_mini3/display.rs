@@ -389,6 +389,9 @@ pub fn render(v: &View, page: usize, blink: bool) -> Frame {
         }
         Page::Target => {
             big_tenths(&mut f, v.target_c, AMBER);
+            // Raised unit, clear of the small tenth below it.
+            f.small("°", 16, 1, AMBER);
+            f.small("C", 19, 1, AMBER);
         }
     }
     f.dots(
