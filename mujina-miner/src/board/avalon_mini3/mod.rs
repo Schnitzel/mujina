@@ -244,6 +244,24 @@ impl FanPwm {
         let ns = PWM_PERIOD_NS * percent.min(100) as u32 / 100;
         std::fs::write(format!("{PWM}/pwm{PWM_CH}/duty_cycle"), ns.to_string())
     }
+
+    /// Duty cycle, percent: the PWM duty last applied, read back from
+    /// sysfs. Not a tachometer or feedback measurement.
+    fn duty(&self) -> io::Result<u8> {
+        let ns = std::fs::read_to_string(format!("{PWM}/pwm{PWM_CH}/duty_cycle"))?;
+        let ns = ns
+            .trim()
+            .parse()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(duty_percent(ns))
+    }
+}
+
+/// Percent for a PWM duty in ns, truncated as `FanPwm::set` truncates.
+/// Clamped to the period first, so a bad read can't overflow.
+fn duty_percent(duty_ns: u64) -> u8 {
+    let period = PWM_PERIOD_NS as u64;
+    (duty_ns.min(period) * 100 / period) as u8
 }
 
 nix::ioctl_write_ptr!(timer_set_window, b'T', 0x20, i32);
@@ -749,6 +767,7 @@ async fn monitor(m: Monitor) {
             };
             let _ = fan.set(sample_duty.map_or(duty, |d| d.max(duty)));
         }
+        let fan_percent = fan.duty().ok();
 
         // ---- mode: mining (always on) or heater (thermostat)
         let (hold, freq, output) = if live.heater {
@@ -862,7 +881,7 @@ async fn monitor(m: Monitor) {
             t.fans = vec![Fan {
                 name: "fan".into(),
                 rpm,
-                percent: None,
+                percent: fan_percent,
                 target_percent: None,
             }];
             t.temperatures = vec![
@@ -1020,5 +1039,19 @@ mod tests {
         assert_eq!(fan_duty(Some(40.0), 30), 40);
         assert_eq!(fan_duty(Some(65.0), 30), 70);
         assert_eq!(fan_duty(Some(90.0), 30), 100);
+    }
+
+    #[test]
+    fn fan_duty_read_back() {
+        assert_eq!(duty_percent(0), 0);
+        assert_eq!(duty_percent(20_000), 50);
+        assert_eq!(duty_percent(40_000), 100);
+        assert_eq!(duty_percent(1_234), 3); // 3.085 %
+        assert_eq!(duty_percent(50_000), 100);
+        assert_eq!(duty_percent(u64::MAX), 100);
+        // Every duty `FanPwm::set` writes reads back as itself.
+        for p in 0..=100u8 {
+            assert_eq!(duty_percent((PWM_PERIOD_NS * p as u32 / 100) as u64), p);
+        }
     }
 }
