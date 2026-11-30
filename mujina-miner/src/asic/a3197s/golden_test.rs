@@ -16,6 +16,9 @@ use super::chain::{BAUD_DEFAULT, BAUD_HIGH, Chain, Link, RiPin};
 use super::crc::crc8_rev;
 use super::frame::{self, BROADCAST};
 use super::pll::{FREQ_INTERVAL, INIT_FREQ, PllConfig};
+use super::regs::{
+    CFG, DEFAULT_CFG, DEFAULT_UART_CFG3, NONCE_FIFO, NONCE_FIFO_WORDS, NONCE_UPDATE, UART_CFG3,
+};
 use super::work;
 
 #[derive(Default)]
@@ -26,6 +29,8 @@ struct FakeChip<'a> {
     rx: VecDeque<u8>,
     init_pending: bool,
     fifo_reads: u32,
+    /// Chip that never answers a nonce-FIFO read.
+    silent: Option<u32>,
 }
 
 impl FakeChip<'_> {
@@ -56,6 +61,9 @@ impl FakeChip<'_> {
         let mut h = [0u8; 10];
         h.copy_from_slice(&b[..10]);
         if reg == 0xa0 {
+            if self.silent == Some(chip) {
+                return;
+            }
             let nw = if chip == 0 && self.fifo_reads == 0 {
                 7
             } else {
@@ -150,6 +158,7 @@ fn matches_sdk_transmit_trace() {
         rx: VecDeque::new(),
         init_pending: false,
         fifo_reads: 0,
+        silent: None,
     };
     let mut chain = Chain::new(link, FakeRi(&log));
     let mut extra = Vec::new();
@@ -218,4 +227,46 @@ fn matches_sdk_transmit_trace() {
         .filter(|l| l.starts_with("NONCE ") || l.starts_with("TEMP "))
         .collect();
     assert_eq!(extra, want_extra);
+}
+
+#[test]
+fn nonce_fifo_read_none_from_silent_chip() {
+    let log = std::cell::RefCell::new(Log::default());
+    let link = FakeChip {
+        log: &log,
+        rx: VecDeque::new(),
+        init_pending: false,
+        fifo_reads: 0,
+        silent: Some(1),
+    };
+    let mut chain = Chain::new(link, FakeRi(&log));
+    let tx = |bytes: &[u8]| {
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        format!("TX {hex}")
+    };
+    let request = |chip| tx(&frame::read(chip, NONCE_FIFO, NONCE_FIFO_WORDS));
+
+    // An answering chip: exactly one request on the link.
+    chain.select(0);
+    let at = log.borrow().0.len();
+    assert!(matches!(chain.read_nonces(), Ok(Some(_))));
+    assert_eq!(log.borrow().0[at..], [request(0)]);
+
+    // A silent chip: the same request, then the soft reset, and nothing
+    // else.
+    chain.select(1);
+    let at = log.borrow().0.len();
+    let errors = chain.stats.read_errors;
+    assert!(matches!(chain.read_nonces(), Ok(None)));
+    assert_eq!(
+        log.borrow().0[at..],
+        [
+            request(1),
+            tx(&frame::write(1, UART_CFG3, &[DEFAULT_UART_CFG3])),
+            tx(&frame::write(1, NONCE_UPDATE, &[0x8000_0000])),
+            tx(&frame::write(1, NONCE_UPDATE, &[0x8000_0000])),
+            tx(&frame::write(1, CFG, &[DEFAULT_CFG])),
+        ]
+    );
+    assert_eq!(chain.stats.read_errors, errors + 1);
 }

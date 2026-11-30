@@ -92,11 +92,26 @@ pub struct ChainTelemetry {
     pub stale_nonces: u64,
     /// Valid chip shares per chip, in chain order.
     pub chip_shares: Vec<u64>,
+    /// Polling passes over the chain completed since bring-up.
+    pub passes: u64,
+    /// Pass of each chip's last answered nonce-FIFO read, in chain order.
+    pub chip_answered: Vec<Option<u64>>,
 }
 
 impl ChainTelemetry {
     pub fn max_temp(&self) -> Option<f32> {
         self.chip_temps.iter().flatten().copied().reduce(f32::max)
+    }
+
+    /// Records a chip visit: whether the chip answered its nonce-FIFO
+    /// read, and whether this visit completed a pass of the chain.
+    fn record_visit(&mut self, chip: u16, answered: bool, pass_done: bool) {
+        if answered && let Some(slot) = self.chip_answered.get_mut(chip as usize) {
+            *slot = Some(self.passes);
+        }
+        if pass_done {
+            self.passes += 1;
+        }
     }
 }
 
@@ -531,6 +546,8 @@ impl<L: Link, P: RiPin> Worker<L, P> {
             t.chips = n;
             t.chip_temps = vec![None; n as usize];
             t.chip_shares = vec![0; n as usize];
+            t.passes = 0;
+            t.chip_answered = vec![None; n as usize];
             t.running = true;
             t.freq_mhz = target;
         }
@@ -551,7 +568,12 @@ impl<L: Link, P: RiPin> Worker<L, P> {
         self.next_chip = (self.next_chip + 1) % self.chips;
 
         self.chain.select(chip);
-        if let Some(nonces) = self.chain.read_nonces()? {
+        let nonces = self.chain.read_nonces()?;
+        self.telemetry
+            .lock()
+            .unwrap()
+            .record_visit(chip, nonces.is_some(), self.next_chip == 0);
+        if let Some(nonces) = nonces {
             for n in nonces {
                 self.check_nonce(n);
             }
@@ -779,4 +801,51 @@ impl<L: Link, P: RiPin> Worker<L, P> {
 /// Version-rolling mask (bits 13..28) of a task.
 fn version_mask(task: &HashTask) -> u32 {
     (u16::from_be_bytes(*task.template.version.gp_bits_mask().as_bytes()) as u32) << 13
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chain(chips: usize) -> ChainTelemetry {
+        ChainTelemetry {
+            chip_answered: vec![None; chips],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn chain_telemetry_record_visit_stamps_current_pass() {
+        let mut t = chain(2);
+        t.record_visit(0, true, false);
+        t.record_visit(1, true, true);
+        assert_eq!(t.chip_answered, [Some(0), Some(0)]);
+        t.record_visit(0, true, false);
+        assert_eq!(t.chip_answered, [Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn chain_telemetry_record_visit_miss_keeps_last_answer() {
+        let mut t = chain(1);
+        t.record_visit(0, true, true);
+        t.record_visit(0, false, true);
+        assert_eq!(t.chip_answered, [Some(0)]);
+    }
+
+    #[test]
+    fn chain_telemetry_record_visit_pass_done_advances_passes() {
+        let mut t = chain(2);
+        t.record_visit(0, false, false);
+        assert_eq!(t.passes, 0);
+        t.record_visit(1, false, true);
+        assert_eq!(t.passes, 1);
+    }
+
+    #[test]
+    fn chain_telemetry_record_visit_ignores_unknown_chip() {
+        let mut t = chain(1);
+        t.record_visit(5, true, true);
+        assert_eq!(t.chip_answered, [None]);
+        assert_eq!(t.passes, 1);
+    }
 }
