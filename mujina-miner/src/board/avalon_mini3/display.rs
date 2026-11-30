@@ -318,7 +318,14 @@ fn digits(v: f64, max_digits: usize) -> String {
 
 /// Render a page (or the state overlay) into a frame. `blink` toggles about
 /// twice a second.
+#[cfg(test)]
 pub fn render(v: &View, page: usize, blink: bool) -> Frame {
+    render_at(v, page, blink, 0)
+}
+
+/// [`render`], with animations (the start screen's scrolling wordmark)
+/// `scroll` steps along.
+pub fn render_at(v: &View, page: usize, blink: bool, scroll: u32) -> Frame {
     let mut f = Frame::default();
     match v.state {
         State::Fault => {
@@ -337,7 +344,7 @@ pub fn render(v: &View, page: usize, blink: bool) -> Frame {
             return f;
         }
         State::Starting => {
-            f.small("START", 1, 3, WHITE);
+            wordmark(&mut f, scroll);
             f.bar(v.progress, BLUE);
             return f;
         }
@@ -402,6 +409,42 @@ pub fn render(v: &View, page: usize, blink: bool) -> Frame {
         list.iter().position(|p| *p == page).unwrap_or(0),
     );
     f
+}
+
+/// The mujina wordmark (mujina.org), 63x12; it scrolls on the start screen.
+const WORDMARK: [&str; 12] = [
+    "................................###..###.......................",
+    "...............................###..###........................",
+    "...............................................................",
+    "...###############.####...###..###..###..#########..##########.",
+    "...###..####..###..###...####.####.####.####...###..###...####.",
+    "..####..###..####.####...###..###..###..###...####.####...###..",
+    "..###..####..###..###....###..###.####.####...###..##########..",
+    ".####..###...###.####...####.###..###..###....###..###...####..",
+    ".###...###..####.##########..###..###.####...####.###....###...",
+    ".###..###...###..##########.####.###..###....###..###....###...",
+    "............................##.................................",
+    "...........................#...................................",
+];
+const WORDMARK_RED: Rgb = (230, 80, 75);
+/// Blank columns between repeats of the scrolling wordmark.
+const WORDMARK_GAP: i32 = 14;
+
+/// The wordmark scrolled in from the right edge by `scroll` columns,
+/// repeating.
+fn wordmark(f: &mut Frame, scroll: u32) {
+    let w = WORDMARK[0].len() as i32;
+    let period = w + WORDMARK_GAP;
+    let x0 = W as i32 - (scroll % period as u32) as i32;
+    for start in [x0, x0 + period] {
+        for (y, row) in WORDMARK.iter().enumerate() {
+            for (x, ch) in row.chars().enumerate() {
+                if ch == '#' {
+                    f.set(start + x as i32, y as i32, WORDMARK_RED);
+                }
+            }
+        }
+    }
 }
 
 /// A temperature as large whole degrees and a small tenth ("21.5");
@@ -549,13 +592,15 @@ mod tests {
             ("heater-target", render_target(21.5, true)),
             (
                 "starting",
-                render(
+                // Scrolled in far enough to show "mu".
+                render_at(
                     &View {
                         state: State::Starting,
                         ..mining.clone()
                     },
                     0,
                     false,
+                    22,
                 ),
             ),
             (

@@ -4,6 +4,11 @@
 //! target + 0.5 the frequency scales down linearly to the minimum; above
 //! target + 0.5 the chain stops (PSU off, quiet) and restarts below target −
 //! 0.3. Minimum run and stop times keep it from cycling.
+//!
+//! The rail voltage follows the frequency ([`rail_cv_for`]): full power runs
+//! at the highest tested point, and turned down it drops to the lowest
+//! voltage that still carries the frequency, which is also the most
+//! efficient.
 
 /// Seconds the chain stays on after starting before it may stop.
 pub const MIN_ON_S: f64 = 300.0;
@@ -11,6 +16,32 @@ pub const MIN_ON_S: f64 = 300.0;
 pub const MIN_OFF_S: f64 = 180.0;
 const BAND: f32 = 0.5;
 const RESTART_BELOW: f32 = 0.3;
+
+/// Highest heater frequency: the top of the tested range (21.5 V).
+pub const MAX_MHZ: u32 = 450;
+
+/// Frequency ceiling of each tested rail voltage (10 mV): above it the hash
+/// rate stops rising while power still climbs (voltage sweep,
+/// docs/PERFORMANCE.md).
+const RAIL: [(u32, u16); 5] = [
+    (250, 1950),
+    (300, 2000),
+    (350, 2050),
+    (400, 2100),
+    (450, 2150),
+];
+
+/// Lowest tested rail voltage that carries `mhz`.
+pub fn rail_cv_for(mhz: u32) -> u16 {
+    RAIL.iter()
+        .find(|(f, _)| mhz <= *f)
+        .map_or(RAIL[RAIL.len() - 1].1, |r| r.1)
+}
+
+/// Highest frequency a rail at `cv` carries; 0 below the lowest tested rail.
+pub fn ceiling_mhz(cv: u16) -> u32 {
+    RAIL.iter().rev().find(|(_, v)| *v <= cv).map_or(0, |r| r.0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Demand {
@@ -107,5 +138,23 @@ mod tests {
         assert!(t.update(700.0, Some(20.5), 21.0, 150, 300).run);
         // Sensor lost: stop.
         assert!(!t.update(800.0, None, 21.0, 150, 300).run);
+    }
+
+    #[test]
+    fn rail_follows_frequency() {
+        assert_eq!(rail_cv_for(150), 1950);
+        assert_eq!(rail_cv_for(250), 1950);
+        assert_eq!(rail_cv_for(260), 2000);
+        assert_eq!(rail_cv_for(400), 2100);
+        assert_eq!(rail_cv_for(450), 2150);
+        assert_eq!(rail_cv_for(500), 2150);
+        assert_eq!(ceiling_mhz(2150), 450);
+        assert_eq!(ceiling_mhz(2098 + 15), 400);
+        assert_eq!(ceiling_mhz(1960), 250);
+        assert_eq!(ceiling_mhz(1200), 0);
+        for (f, cv) in RAIL {
+            assert_eq!(ceiling_mhz(rail_cv_for(f)), f);
+            assert_eq!(rail_cv_for(f), cv);
+        }
     }
 }

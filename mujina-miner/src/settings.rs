@@ -115,6 +115,14 @@ const MINI3_KEYS: &[BoardKey] = &[
         true,
     ),
     BoardKey::num(
+        "heater_max_frequency_mhz",
+        "MUJINA_MINI3_HEATER_MAX_FREQ",
+        150.0,
+        450.0,
+        10.0,
+        true,
+    ),
+    BoardKey::num(
         "heater_min_frequency_mhz",
         "MUJINA_MINI3_HEATER_MIN_FREQ",
         100.0,

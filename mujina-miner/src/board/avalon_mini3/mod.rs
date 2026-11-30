@@ -13,17 +13,22 @@
 //! | variable                       | default | meaning                               |
 //! |--------------------------------|---------|---------------------------------------|
 //! | `MUJINA_MINI3_MODE`            | mining  | `mining` (always on) or `heater` (live) |
-//! | `MUJINA_MINI3_FREQ`            | 300     | chip frequency, MHz; heater maximum (live) |
+//! | `MUJINA_MINI3_FREQ`            | 300     | mining chip frequency, MHz (live)     |
 //! | `MUJINA_MINI3_HEATER_TARGET`   | 21      | heater room target, C (live)          |
+//! | `MUJINA_MINI3_HEATER_MAX_FREQ` | 450     | heater maximum frequency, MHz (live)  |
 //! | `MUJINA_MINI3_HEATER_MIN_FREQ` | 150     | heater minimum frequency, MHz (live)  |
 //! | `MUJINA_MINI3_BRIGHTNESS`      | 10      | display brightness, % (live)          |
 //! | `MUJINA_MINI3_PAGE_SECONDS`    | 8       | display page rotation, s; 0 = manual (live) |
-//! | `MUJINA_MINI3_VOLTAGE`         | 2100    | hashboard rail, 10 mV (1950..2150)    |
+//! | `MUJINA_MINI3_VOLTAGE`         | 2100    | mining hashboard rail, 10 mV (1950..2150) |
 //! | `MUJINA_MINI3_CHIP_DIFF`       | 256     | chip nonce filter difficulty          |
 //! | `MUJINA_MINI3_CADENCE_MS`      | 30      | pause between chip visits, ms         |
 //! | `MUJINA_MINI3_MAX_POWER_W`     | 800     | output power trip, W                  |
 //! | `MUJINA_MINI3_KEY_TP1`         | 103     | key code of touch pad 1 (KEY_UP)      |
 //! | `MUJINA_MINI3_KEY_TP2`         | 106     | key code of touch pad 2 (KEY_RIGHT)   |
+//!
+//! In heater mode the rail voltage follows the frequency (`heater::rail_cv_for`)
+//! and is changed while the chain runs: raised before the frequency goes up,
+//! lowered after it has come down.
 //!
 //! Touch pads: tp1 click = display on/off, tp1 hold 2 s = pause/resume;
 //! tp2 click = next page, tp2 double click = mining/heater mode, tp2 hold
@@ -41,7 +46,7 @@ mod inlet;
 
 use std::io;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -154,6 +159,7 @@ struct Live {
     freq_mhz: u32,
     target_c: f32,
     heater_min_mhz: u32,
+    heater_max_mhz: u32,
     brightness_pct: u8,
     page_seconds: u32,
 }
@@ -177,6 +183,8 @@ impl Live {
             freq_mhz: (val("frequency_mhz", 300.0) as u32).min(FREQ_MAX_MHZ),
             target_c: val("heater_target_c", 21.0) as f32,
             heater_min_mhz: val("heater_min_frequency_mhz", 150.0) as u32,
+            heater_max_mhz: (val("heater_max_frequency_mhz", heater::MAX_MHZ as f64) as u32)
+                .min(heater::MAX_MHZ),
             brightness_pct: val("display_brightness_pct", 10.0) as u8,
             page_seconds: val("display_page_seconds", 8.0) as u32,
         }
@@ -282,7 +290,8 @@ async fn psu_off(psu: &Psu) -> Result<()> {
 struct Mini3Power {
     psu: Psu,
     gpio29: SysfsGpio,
-    voltage_cv: u16,
+    /// Rail voltage to power up at, 10 mV; the monitor keeps it current.
+    rail_cv: Arc<AtomicU16>,
     fan_floor: Arc<Mutex<u8>>,
 }
 
@@ -304,7 +313,7 @@ impl ChainPower for Mini3Power {
     fn power_on(&mut self) -> Result<()> {
         self.gpio29.set(false)?;
         *self.fan_floor.lock().unwrap() = 80; // until chip temperatures arrive
-        let cv = self.voltage_cv;
+        let cv = self.rail_cv.load(Ordering::SeqCst);
         let mut p = self.psu.blocking_lock();
         block_on(p.set_voltage_cv(cv))?;
         block_on(p.set_on(true))?;
@@ -376,10 +385,15 @@ async fn create_board() -> Result<BackplaneConnector> {
     // Heater mode starts held until the thermostat asks for heat.
     let control = Arc::new(ChainControl::new(live.freq_mhz));
     control.set_hold(live.heater);
+    let rail_cv = Arc::new(AtomicU16::new(if live.heater {
+        heater::rail_cv_for(live.heater_max_mhz)
+    } else {
+        settings.voltage_cv
+    }));
     let power = Mini3Power {
         psu: psu.clone(),
         gpio29: SysfsGpio::new(GPIO29)?,
-        voltage_cv: settings.voltage_cv,
+        rail_cv: rail_cv.clone(),
         fan_floor: fan_floor.clone(),
     };
     let chain = Chain::new(SerialLink::open(CHAIN_UART).context("chain UART")?, ri);
@@ -433,6 +447,7 @@ async fn create_board() -> Result<BackplaneConnector> {
         fan_floor,
         chain: chain_tel,
         control,
+        rail_cv,
         fault,
         telemetry_tx,
         matrix,
@@ -491,6 +506,7 @@ struct Monitor {
     fan_floor: Arc<Mutex<u8>>,
     chain: SharedTelemetry,
     control: Arc<ChainControl>,
+    rail_cv: Arc<AtomicU16>,
     fault: Arc<AtomicBool>,
     telemetry_tx: watch::Sender<BoardTelemetry>,
     matrix: Option<Matrix>,
@@ -519,6 +535,7 @@ async fn monitor(m: Monitor) {
         fan_floor,
         chain,
         control,
+        rail_cv,
         fault,
         telemetry_tx,
         mut matrix,
@@ -530,7 +547,8 @@ async fn monitor(m: Monitor) {
         .ok();
     let mut slow = time::interval(Duration::from_secs(1));
     slow.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut fast = time::interval(Duration::from_millis(250));
+    // Fast enough for the start screen's scrolling wordmark.
+    let mut fast = time::interval(Duration::from_millis(125));
     fast.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let t0 = Instant::now();
     let mut failures = 0u32;
@@ -552,6 +570,8 @@ async fn monitor(m: Monitor) {
     };
     let mut gestures = Gestures::new(&[s.key_tp1, s.key_tp2], &[s.key_tp2]);
     let mut last_view: Option<View> = None;
+    // When the start screen appeared, so its wordmark scrolls in from the edge.
+    let mut starting_since = Instant::now();
     let mut ticks = 0u64;
 
     loop {
@@ -598,7 +618,8 @@ async fn monitor(m: Monitor) {
                             ui.page += 1;
                             ui.page_since = Instant::now();
                         }
-                        display::render(v, ui.page, blink)
+                        let scroll = (starting_since.elapsed().as_millis() / 125) as u32;
+                        display::render_at(v, ui.page, blink, scroll)
                     };
                     let bright = (live.brightness_pct as u32 * 255 / 100) as u8;
                     if let Err(e) = mx.show(&frame, bright) {
@@ -719,13 +740,60 @@ async fn monitor(m: Monitor) {
                 room,
                 live.target_c,
                 live.heater_min_mhz,
-                live.freq_mhz,
+                live.heater_max_mhz,
             );
             (ui.paused || !d.run, d.frequency_mhz, d.output)
         } else {
             (ui.paused, live.freq_mhz, 0.0)
         };
-        control.set_frequency(freq.min(FREQ_MAX_MHZ));
+        let freq = freq.min(FREQ_MAX_MHZ);
+
+        // ---- rail voltage: the heater's follows its frequency; mining uses
+        // the set voltage. Up before the frequency rises, down after it falls.
+        let want_cv = if live.heater {
+            heater::rail_cv_for(freq)
+        } else {
+            s.voltage_cv
+        };
+        // Lower the heater's rail only with 20 MHz to spare, so a demand
+        // hovering at a ceiling doesn't toggle the voltage.
+        let down_cv = if live.heater {
+            heater::rail_cv_for(freq + 20)
+        } else {
+            want_cv
+        };
+        let cv = rail_cv.load(Ordering::SeqCst);
+        let vout = status.as_ref().ok().filter(|st| st.on).map(|st| st.vout_cv);
+        let new_cv = if vout.is_none() || want_cv > cv {
+            want_cv // when off, it is used at the next power-up
+        } else if down_cv < cv && tel.freq_mhz <= freq.max(heater::ceiling_mhz(down_cv)) {
+            down_cv
+        } else {
+            cv
+        };
+        if new_cv != cv && !fault.load(Ordering::SeqCst) {
+            rail_cv.store(new_cv, Ordering::SeqCst);
+            if vout.is_some() {
+                match psu.lock().await.set_voltage_cv(new_cv).await {
+                    Ok(()) => info!(
+                        from = cv as f32 / 100.0,
+                        to = new_cv as f32 / 100.0,
+                        freq_mhz = freq,
+                        "Avalon Mini 3: hashboard voltage"
+                    ),
+                    Err(e) => warn!(error = %e, "setting the hashboard voltage failed"),
+                }
+            }
+        }
+        // In heater mode the frequency only rises once the rail has reached
+        // the voltage for it (a 0.3 V margin for the reading under load).
+        let applied = match vout {
+            Some(v) if live.heater && tel.running => freq
+                .min(heater::ceiling_mhz(v + 30))
+                .max(tel.freq_mhz.min(freq)),
+            _ => freq,
+        };
+        control.set_frequency(applied);
         control.set_hold(hold);
 
         // ---- hashrate (~10 s average of chip shares)
@@ -749,6 +817,13 @@ async fn monitor(m: Monitor) {
         } else {
             State::Running
         };
+        if state == State::Starting
+            && last_view
+                .as_ref()
+                .is_none_or(|v| v.state != State::Starting)
+        {
+            starting_since = Instant::now();
+        }
         last_view = Some(View {
             heater: live.heater,
             state,
