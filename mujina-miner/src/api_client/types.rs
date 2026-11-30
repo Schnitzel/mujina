@@ -106,6 +106,22 @@ pub struct ThreadTelemetry {
     /// Hashrate in hashes per second.
     pub hashrate: u64,
     pub is_active: bool,
+    /// Nonces that failed the chip target. Cumulative since the daemon
+    /// started; left out when the board does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_errors: Option<u64>,
+    /// Read errors on the link to the chips. Cumulative since the daemon
+    /// started; may lag the other counters (the A3197S thread refreshes
+    /// it every 5 s while the chain runs and when it shuts down). Left
+    /// out when the board does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_errors: Option<u64>,
+    /// Nonces for work the thread no longer holds. New jobs discard old
+    /// work, so this rises in normal operation and is not purely an
+    /// error count. Cumulative since the daemon started; left out when
+    /// the board does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_nonces: Option<u64>,
 }
 
 /// Writable fields for `PATCH /api/v0/miner`.
@@ -238,5 +254,46 @@ mod tests {
             "expected float, got {}",
             json["difficulty"]
         );
+    }
+
+    fn thread_telemetry() -> ThreadTelemetry {
+        ThreadTelemetry {
+            name: "chain".into(),
+            hashrate: 0,
+            is_active: true,
+            hardware_errors: None,
+            link_errors: None,
+            stale_nonces: None,
+        }
+    }
+
+    #[test]
+    fn thread_telemetry_errors_omitted_when_none() {
+        let json = serde_json::to_value(thread_telemetry()).unwrap();
+        for key in ["hardware_errors", "link_errors", "stale_nonces"] {
+            assert!(json.get(key).is_none(), "{key} present in {json}");
+        }
+        let back: ThreadTelemetry = serde_json::from_value(json).unwrap();
+        assert_eq!(back.hardware_errors, None);
+        assert_eq!(back.link_errors, None);
+        assert_eq!(back.stale_nonces, None);
+    }
+
+    #[test]
+    fn thread_telemetry_errors_round_trip() {
+        let thread = ThreadTelemetry {
+            hardware_errors: Some(1),
+            link_errors: Some(2),
+            stale_nonces: Some(3),
+            ..thread_telemetry()
+        };
+        let json = serde_json::to_value(&thread).unwrap();
+        assert_eq!(json["hardware_errors"], 1);
+        assert_eq!(json["link_errors"], 2);
+        assert_eq!(json["stale_nonces"], 3);
+        let back: ThreadTelemetry = serde_json::from_value(json).unwrap();
+        assert_eq!(back.hardware_errors, Some(1));
+        assert_eq!(back.link_errors, Some(2));
+        assert_eq!(back.stale_nonces, Some(3));
     }
 }

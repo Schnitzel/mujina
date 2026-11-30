@@ -98,6 +98,13 @@ the chip frequency now and the one it is moving to, and, in heater
 mode, the heater's `target_c` and `output` (0--1). Boards that don't
 report it leave it out.
 
+A board's threads may also report error counters, cumulative since
+the daemon started: `hardware_errors` (nonces that failed the chip
+target), `link_errors` (read errors on the link to the chips) and
+`stale_nonces` (nonces for work the thread no longer holds; these
+rise in normal operation as new jobs replace old work). Boards that
+don't report them leave them out.
+
 ### Sources
 
 | Method | Path              | Description          |

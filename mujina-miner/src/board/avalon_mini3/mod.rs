@@ -922,6 +922,9 @@ async fn monitor(m: Monitor) {
                 name: "chain".into(),
                 hashrate: hashrate as u64,
                 is_active: tel.running,
+                hardware_errors: Some(tel.hw_errors),
+                link_errors: Some(tel.link_errors),
+                stale_nonces: Some(tel.stale_nonces),
             }];
             t.status = Some(BoardStatus {
                 state: match state {
