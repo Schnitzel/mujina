@@ -136,9 +136,10 @@ const SMALL: &[(char, &[&str])] = &[
     ('^', &[".#.", "###"]),
     ('v', &["###", ".#."]),
     ('>', &["#..", "##.", "###", "##.", "#.."]),
-    // icons: chip, house
+    // icons: chip, house, target (setpoint)
     ('c', &["#.#.#", ".###.", "#####", ".###.", "#.#.#"]),
     ('h', &["..#..", ".###.", "#####", ".#.#.", ".###."]),
+    ('t', &[".###.", "#...#", "#.#.#", "#...#", ".###."]),
 ];
 
 /// One frame, `None` = off.
@@ -388,10 +389,12 @@ pub fn render(v: &View, page: usize, blink: bool) -> Frame {
             }
         }
         Page::Target => {
-            big_tenths(&mut f, v.target_c, AMBER);
-            // Raised unit, clear of the small tenth below it.
+            // One column further left than the other pages, so the tenth
+            // and the icon both fit.
+            big_tenths(&mut f, v.target_c, 0, AMBER);
             f.small("°", 16, 1, AMBER);
             f.small("C", 19, 1, AMBER);
+            f.small("t", 17, 7, DIM);
         }
     }
     f.dots(
@@ -403,10 +406,10 @@ pub fn render(v: &View, page: usize, blink: bool) -> Frame {
 
 /// A temperature as large whole degrees and a small tenth ("21.5");
 /// returns the next free column.
-fn big_tenths(f: &mut Frame, t: f32, c: Rgb) -> i32 {
+fn big_tenths(f: &mut Frame, t: f32, x: i32, c: Rgb) -> i32 {
     let t = (t * 10.0).round() / 10.0;
     let whole = t.trunc() as i32;
-    let x = f.big(&format!("{whole}"), 1, 1, c);
+    let x = f.big(&format!("{whole}"), x, 1, c);
     let tenth = ((t - whole as f32) * 10.0).round() as i32;
     f.small(&format!(".{tenth}"), x, 5, c)
 }
@@ -414,7 +417,7 @@ fn big_tenths(f: &mut Frame, t: f32, c: Rgb) -> i32 {
 /// The target-temperature editor.
 pub fn render_target(target: f32, blink: bool) -> Frame {
     let mut f = Frame::default();
-    big_tenths(&mut f, target, AMBER);
+    big_tenths(&mut f, target, 1, AMBER);
     f.small("^", 18, 1, WHITE);
     f.small("v", 18, 8, WHITE);
     if blink {
