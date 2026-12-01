@@ -566,7 +566,6 @@ struct Ui {
     /// Heater target being edited, and the last touch.
     editing: Option<(f32, Instant)>,
     message: Option<(Frame, Instant)>,
-    paused: bool,
 }
 
 async fn monitor(m: Monitor) {
@@ -611,7 +610,6 @@ async fn monitor(m: Monitor) {
         on: true,
         editing: None,
         message: None,
-        paused: false,
     };
     let mut gestures = Gestures::new(&[s.key_tp1, s.key_tp2], &[s.key_tp2]);
     let mut last_view: Option<View> = None;
@@ -795,6 +793,9 @@ async fn monitor(m: Monitor) {
         }
         let fan_percent = fan.duty().ok();
 
+        // ---- paused through the API or the touch pad (crate::pause)
+        let paused = crate::pause::is_paused();
+
         // ---- mode: mining (always on) or heater (thermostat)
         let (hold, freq, output) = if live.heater {
             let d = thermostat.update(
@@ -804,9 +805,9 @@ async fn monitor(m: Monitor) {
                 live.heater_min_mhz,
                 live.heater_max_mhz,
             );
-            (ui.paused || !d.run, d.frequency_mhz, d.output)
+            (paused || !d.run, d.frequency_mhz, d.output)
         } else {
-            (ui.paused, live.freq_mhz, 0.0)
+            (paused, live.freq_mhz, 0.0)
         };
         let freq = freq.min(FREQ_MAX_MHZ);
 
@@ -870,7 +871,7 @@ async fn monitor(m: Monitor) {
 
         let state = if fault.load(Ordering::SeqCst) {
             State::Fault
-        } else if ui.paused {
+        } else if paused {
             State::Paused
         } else if hold {
             State::Idle
@@ -1015,9 +1016,10 @@ fn on_gesture(g: Gesture, s: &Settings, live: &mut Live, ui: &mut Ui, thermostat
     match g {
         Gesture::Click(c) if c == tp1 => ui.on = !ui.on,
         Gesture::Hold(c) if c == tp1 => {
-            ui.paused = !ui.paused;
-            info!(paused = ui.paused, "Avalon Mini 3: paused on the device");
-            ui.message = msg(if ui.paused {
+            let paused = !crate::pause::is_paused();
+            crate::pause::set_paused(paused);
+            info!(paused, "Avalon Mini 3: paused on the device");
+            ui.message = msg(if paused {
                 render_message("PAUSE", "", AMBER)
             } else {
                 render_message("RUN", "", WHITE)

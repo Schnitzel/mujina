@@ -206,9 +206,6 @@ struct Scheduler {
 
     /// Holds the first source broadcast until startup enumeration completes
     startup_gate: StartupGate,
-
-    /// Mining paused
-    paused: bool,
 }
 
 impl Scheduler {
@@ -220,7 +217,6 @@ impl Scheduler {
             stats: MiningStats::default(),
             last_thread_count: 0,
             startup_gate: StartupGate::new(),
-            paused: false,
         }
     }
 
@@ -273,7 +269,7 @@ impl Scheduler {
             uptime_secs: self.stats.start_time.elapsed().as_secs(),
             hashrate: u64::from(self.measured_hashrate()),
             shares_submitted: self.stats.shares_submitted,
-            paused: self.paused,
+            paused: crate::pause::is_paused(),
             boards: vec![],
             sources: self
                 .sources
@@ -818,14 +814,14 @@ impl Scheduler {
     ) {
         match cmd {
             SchedulerCommand::PauseMining { reply } => {
-                self.paused = true;
-                warn!("Mining paused via API (not yet implemented)");
+                crate::pause::set_paused(true);
+                info!("Mining paused via API (boards that can switch their hashboards off do)");
                 let _ = miner_telemetry_tx.send(self.compute_miner_telemetry());
                 let _ = reply.send(Ok(()));
             }
             SchedulerCommand::ResumeMining { reply } => {
-                self.paused = false;
-                warn!("Mining resumed via API (not yet implemented)");
+                crate::pause::set_paused(false);
+                info!("Mining resumed via API");
                 let _ = miner_telemetry_tx.send(self.compute_miner_telemetry());
                 let _ = reply.send(Ok(()));
             }
