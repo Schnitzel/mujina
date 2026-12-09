@@ -25,6 +25,8 @@
 //! | `MUJINA_MINI3_MAX_POWER_W`     | 800     | output power trip, W                  |
 //! | `MUJINA_MINI3_KEY_TP1`         | 103     | key code of touch pad 1 (KEY_UP)      |
 //! | `MUJINA_MINI3_KEY_TP2`         | 106     | key code of touch pad 2 (KEY_RIGHT)   |
+//! | `MUJINA_MINI3_LOG`             | /var/log/mujina-minerd.log | daemon log, saved on a trip |
+//! | `MUJINA_MINI3_DATA_DIR`        | /data/mujina | trip logs and PSU retry record   |
 //!
 //! In heater mode the rail voltage follows the frequency (`heater::rail_cv_for`)
 //! and is changed while the chain runs: raised before the frequency goes up,
@@ -35,17 +37,22 @@
 //! 2 s = edit the heater target (tp1 −0.5 C, tp2 +0.5 C).
 //!
 //! Safety, in both modes: a monitor task trips on output power, chip
-//! temperature (95 C), hashboard temperature (80 C), fan stall, PSU error or
-//! lost telemetry. A trip switches the PSU off directly and stops the chain
-//! thread until mujina restarts.
+//! temperature (95 C), hashboard temperature (80 C), fan stall, a PSU error
+//! lasting 10 s or with the output down (`psu_guard`), or lost telemetry. A
+//! trip switches the PSU off directly and stops the chain thread until
+//! mujina restarts, and saves the end of the log to the data directory. After
+//! a PSU error trip mujina restarts itself in 5 minutes, at most 3 times in
+//! 24 hours; the other trips stay until restarted by hand.
 
 mod buttons;
 mod display;
 mod heater;
 mod inlet;
+mod psu_guard;
 
 use std::io;
 use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -124,6 +131,9 @@ struct Settings {
     max_power_w: u16,
     key_tp1: u16,
     key_tp2: u16,
+    /// The daemon's log, copied to `data_dir` on a trip.
+    log_path: PathBuf,
+    data_dir: PathBuf,
 }
 
 fn env_num<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -142,6 +152,10 @@ impl Settings {
             max_power_w: env_num("MUJINA_MINI3_MAX_POWER_W", 800),
             key_tp1: env_num("MUJINA_MINI3_KEY_TP1", buttons::KEY_UP),
             key_tp2: env_num("MUJINA_MINI3_KEY_TP2", buttons::KEY_RIGHT),
+            log_path: std::env::var_os("MUJINA_MINI3_LOG")
+                .map_or_else(|| "/var/log/mujina-minerd.log".into(), PathBuf::from),
+            data_dir: std::env::var_os("MUJINA_MINI3_DATA_DIR")
+                .map_or_else(|| "/data/mujina".into(), PathBuf::from),
         };
         if !(1950..=2150).contains(&s.voltage_cv) {
             bail!(
@@ -307,6 +321,26 @@ async fn psu_off(psu: &Psu) -> Result<()> {
         }
     }
     bail!("PSU did not confirm off")
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Copy the end of the log to the data directory, off the monitor task and
+/// a moment later so the trip lines are in it.
+fn save_trip_log(log: &std::path::Path, dir: &std::path::Path) {
+    let (log, dir) = (log.to_path_buf(), dir.to_path_buf());
+    let now = unix_now();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        match psu_guard::save_trip_log(&log, &dir, now) {
+            Ok(p) => info!(path = %p.display(), "Avalon Mini 3: trip log saved"),
+            Err(e) => warn!(error = %e, "Avalon Mini 3: saving the trip log failed"),
+        }
+    });
 }
 
 /// Hashboard power for the chain worker. Runs on the worker's OS thread and
@@ -603,6 +637,11 @@ async fn monitor(m: Monitor) {
     let mut sampler = RoomSampler::default();
     let mut trip_shown: Option<&'static str> = None;
     let mut trip_reason: Option<String> = None;
+    let mut psu_error = psu_guard::ErrorGate::default();
+    let mut psu_history = psu_guard::History::default();
+    let retries = psu_guard::Retries::new(&s.data_dir);
+    // Set after a PSU error trip: when mujina restarts to try again.
+    let mut retry_at: Option<Instant> = None;
     let mut mtime = file_mtime();
     let mut ui = Ui {
         page: 0,
@@ -735,13 +774,42 @@ async fn monitor(m: Monitor) {
         match &status {
             Ok(st) => {
                 failures = 0;
+                psu_history.push(*st);
+                let error = match psu_error.update(st) {
+                    psu_guard::ErrorEvent::Trip(why) => Some(why),
+                    psu_guard::ErrorEvent::Raised(code) => {
+                        warn!(
+                            psu = %psu_guard::describe(st),
+                            "Avalon Mini 3: PSU error code {code:#06x}; running on while the output holds"
+                        );
+                        None
+                    }
+                    psu_guard::ErrorEvent::Cleared(secs) => {
+                        info!(
+                            seconds = secs,
+                            psu = %psu_guard::describe(st),
+                            "Avalon Mini 3: PSU error cleared"
+                        );
+                        None
+                    }
+                    psu_guard::ErrorEvent::None => None,
+                };
                 if st.pout_w > s.max_power_w {
                     trip = Some(format!(
                         "output power {} W > {} W",
                         st.pout_w, s.max_power_w
                     ));
-                } else if st.on && st.error != 0 {
-                    trip = Some(format!("PSU error code {:#06x}", st.error));
+                } else if error.is_some() {
+                    trip = error;
+                }
+                if ticks.is_multiple_of(60) && (st.on || st.error != 0) {
+                    info!(
+                        psu = %psu_guard::describe(st),
+                        chip_max = ?max_chip,
+                        board = ?board_t,
+                        fan_rpm = ?rpm,
+                        "Avalon Mini 3: power"
+                    );
                 }
                 if st.on && rpm == Some(0) {
                     stalled_s += 1;
@@ -773,8 +841,34 @@ async fn monitor(m: Monitor) {
         if let Some(why) = trip.filter(|_| running || fault.load(Ordering::SeqCst)) {
             if !fault.swap(true, Ordering::SeqCst) {
                 error!(reason = %why, "Avalon Mini 3 SAFETY TRIP: switching the hashboard off");
+                for line in psu_history.lines() {
+                    error!("Avalon Mini 3: PSU before the trip: {line}");
+                }
                 trip_shown = Some(trip_code(&why));
                 trip_reason = Some(why.clone());
+                if why.starts_with("PSU error code") {
+                    let used = retries.used(unix_now());
+                    if used < psu_guard::RETRIES {
+                        retry_at =
+                            Some(Instant::now() + Duration::from_secs(psu_guard::RETRY_AFTER_S));
+                        trip_reason = Some(format!(
+                            "{why}; restarting in {} minutes (retry {} of {} in 24 h)",
+                            psu_guard::RETRY_AFTER_S / 60,
+                            used + 1,
+                            psu_guard::RETRIES
+                        ));
+                    } else {
+                        trip_reason = Some(format!(
+                            "{why}; {} retries used in 24 h, restart by hand",
+                            psu_guard::RETRIES
+                        ));
+                    }
+                    info!(
+                        retry = retry_at.is_some(),
+                        used, "Avalon Mini 3: PSU error trip"
+                    );
+                }
+                save_trip_log(&s.log_path, &s.data_dir);
             }
             let _ = fan.set(100);
             if let Err(e) = psu_off(&psu).await {
@@ -792,6 +886,28 @@ async fn monitor(m: Monitor) {
             let _ = fan.set(sample_duty.map_or(duty, |d| d.max(duty)));
         }
         let fan_percent = fan.duty().ok();
+
+        // ---- restart to try again after a PSU error trip (PSU stays off)
+        if retry_at.is_some_and(|at| Instant::now() >= at) {
+            retry_at = None;
+            match retries.record(unix_now()) {
+                Ok(n) => {
+                    info!(
+                        retry = n,
+                        of = psu_guard::RETRIES,
+                        "Avalon Mini 3: restarting after a PSU error trip"
+                    );
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::getpid(),
+                        nix::sys::signal::Signal::SIGTERM,
+                    );
+                }
+                Err(e) => {
+                    error!(error = %e, "Avalon Mini 3: recording the PSU retry failed; not retrying");
+                    trip_reason = trip_reason.map(|r| format!("{r}; retry not possible"));
+                }
+            }
+        }
 
         // ---- paused through the API or the touch pad (crate::pause)
         let paused = crate::pause::is_paused();
