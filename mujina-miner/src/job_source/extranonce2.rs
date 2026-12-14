@@ -180,7 +180,7 @@ impl Extranonce2Range {
         }
 
         let total = self.len();
-        if (total as usize) < n {
+        if total < n as u64 {
             return None;
         }
 
@@ -364,6 +364,16 @@ mod tests {
         assert_eq!(splits[0].len(), 4);
         assert_eq!(splits[1].len(), 3);
         assert_eq!(splits[2].len(), 3);
+    }
+
+    #[test]
+    fn test_range_split_full_4_byte_range() {
+        // 2^32 values, which doesn't fit in a usize on 32-bit targets
+        let range = Extranonce2Range::new(4).unwrap();
+        let splits = range.split(3).unwrap();
+
+        assert_eq!(splits.len(), 3);
+        assert_eq!(splits.iter().map(|r| r.len()).sum::<u64>(), 1 << 32);
     }
 
     // Extranonce2Iter tests
